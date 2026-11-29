@@ -34,6 +34,8 @@
 
 #define NUM_FAT_SECTORS 30716   // 15megs / 512bytes = 30720, but we used 4 records for the header (8 bytes)
 #define NUM_FLASH_SECTORS 3840  // 15megs / 4096bytes = 3840
+//#define NUM_FAT_SECTORS 6141   // 3megs / 512bytes = 6144, but we used 4 records for the header (8 bytes)
+//#define NUM_FLASH_SECTORS 768  // 3megs / 4096bytes = 768
  
 typedef struct {
     uint8_t header[8];
@@ -185,6 +187,15 @@ void flash_fs_read_FAT_sector(uint16_t fat_sector, void *buffer)
     return;
 }
 
+uint32_t flash_fs_get_FAT_sector_location(uint16_t fat_sector)
+{
+    int mapEntry = fs_map.sectors[fat_sector];
+    if (mapEntry)
+        return flash_sector_location(getMapSector(mapEntry), getMapOffset(mapEntry));
+    else
+        return 0;
+}
+
 void flash_fs_write_FAT_sector(uint16_t fat_sector, const void *buffer)
 {
     uint16_t mapEntry = fs_map.sectors[fat_sector];
@@ -221,6 +232,15 @@ void flash_read_sector(uint16_t sector, uint8_t offset, void *buffer, uint16_t s
     uint32_t addr = fs_start + (sector * FLASH_SECTOR_SIZE) + (offset * 512);   
     memcpy(buffer, (unsigned char *)addr, size);
 }
+
+uint32_t flash_sector_location(uint16_t sector, uint8_t offset)
+{
+//  printf("[FS] READ: %d, %d (%d)\n", sector, offset, size);
+    uint32_t fs_start = XIP_BASE + HW_FLASH_STORAGE_BASE;
+    uint32_t addr = fs_start + (sector * FLASH_SECTOR_SIZE) + (offset * 512);   
+    return addr;
+}
+
 
 void flash_erase_sector(uint16_t sector)
 {

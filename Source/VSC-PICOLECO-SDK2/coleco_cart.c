@@ -130,9 +130,9 @@
 
 
 char RBLo,RBHi;
-#define BINLENGTH  1024*128+1
+#define BINLENGTH  1024*64+1
 unsigned char ROM[BINLENGTH];
-unsigned char RAM[1024];
+//unsigned char RAM[1024];
 unsigned char files[256*100] = {0};
 unsigned char nomefiles[32*25] = {0};
 char curPath[256] = "";
@@ -147,6 +147,9 @@ int lastpos;
 volatile bool cartLoading = false;
 volatile int tmpBankSwitch = 0;
 volatile int bankswitch = 0;
+
+uint32_t sectorMap[((1024*1024)/512)];
+
 
 ////////////////////////////////////////////////////////////////////////////////////
 //                     Error(N)
@@ -180,26 +183,23 @@ void error(int numblink){
 __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
     uint32_t addr;
     char dataWrite=0;
-    volatile uint32_t pins;
+    uint32_t pins;
     uint8_t bank=0;
-	uint8_t Ena_bank=0;
-	uint32_t lookup_bank[8]= {0x0,0x4000,0x8000,0xc000,0x10000,0x14000,0x18000,0x1c000};
+	bool	otherCpuPaused = false;
 
-	multicore_lockout_victim_init();
-   
     gpio_set_dir_in_masked(ALWAYS_IN_MASK);
     // Initial conditions
     SET_DATA_MODE_IN;
     
 	while(1) {
-		while(bankswitch==0) {	
+		while(bankswitch == 0) {	
 			pins=gpio_get_all();
-			Ena_bank=((pins & FLAG_MASK)>>FCE0_PIN);
+			uint8_t Ena_bank=((pins & FLAG_MASK)>>FCE0_PIN);
 			if (Ena_bank!=0b1111) {
 				addr = (pins & BUS_PIN_MASK);
 				if (Ena_bank==0b0111) {
 					if ((addr >= 0x7000)) {		
-						if (addr>=0x7100) {
+						if (addr >= 0x7100) {
 							SET_DATA_MODE_OUT;
 							gpio_put_masked(DATA_PIN_MASK,ROM[addr]<<16);
 							/*
@@ -212,10 +212,10 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 								pins--;
 							}
 							SET_DATA_MODE_IN;
-							ROM[0xf001]=addr-0x7100;
+							ROM[0xf001] = (addr-0x7100);
 						} else {	
 							SET_DATA_MODE_OUT;
-							gpio_put_masked(DATA_PIN_MASK,ROM[addr]<<16);
+							gpio_put_masked(DATA_PIN_MASK, ROM[addr] << 16);
 							/*
 							Wait for the cycle to complete before relasing the data. If we
 							release it to soon the data is intermittantly missed. This caused 
@@ -226,12 +226,12 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 								pins--;
 							}
 							SET_DATA_MODE_IN;
-							ROM[0xf000]=addr-0x7000;
+							ROM[0xf000] = (addr - 0x7000);
 						} 
 					}
 				} else {
 					SET_DATA_MODE_OUT;
-					gpio_put_masked(DATA_PIN_MASK,ROM[addr]<<16);
+					gpio_put_masked(DATA_PIN_MASK, ROM[addr] << 16);
 					/*
 					Wait for the cycle to complete before relasing the data. If we
 					release it to soon the data is intermittantly missed. This caused 
@@ -246,18 +246,19 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 			} 	
 		}	  // game choosen at this point!
 
-		while (bankswitch==1) {
+		while (bankswitch == 1) {
+			otherCpuPaused = true;
+			multicore_lockout_start_blocking();
 			pins=gpio_get_all();
-			Ena_bank=((pins & FLAG_MASK)>>FCE0_PIN);	
-			addr = (pins & BUS_PIN_MASK);
-			if (Ena_bank!=0b1111) {
+			if ((pins & FLAG_MASK) != 0x0f000000) {
 				addr = (pins & BUS_PIN_MASK);
 				SET_DATA_MODE_OUT;
-				gpio_put_masked(DATA_PIN_MASK,ROM[addr]<<16);
+				gpio_put_masked(DATA_PIN_MASK,
+					*((BYTE*)(sectorMap[(addr >> 9)] + (addr & 0x1ff))) << 16);
 				/*
 				Wait for the cycle to complete before relasing the data. If we
 				release it to soon the data is intermittantly missed. This caused 
-				many cartridges to be flaky. We don't need more CPU sppeed, just 
+				many cartridges to be flaky. We don't need more CPU speed, just 
 				the waiting works fine.
 				*/
 				while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
@@ -266,35 +267,40 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 				SET_DATA_MODE_IN;
 			}  	
 		}	  
-		if ((bankswitch==2)||(bankswitch==4)) { //128k
+		if ((bankswitch >= 3) && (bankswitch <= 7)) { //MegaCarts
+			otherCpuPaused = true;
+			multicore_lockout_start_blocking();
 			bank=0;
-			uint32_t romBankMask;
+			uint32_t romBankMask = 0;
 			uint32_t romOffset = 0;
-			uint32_t addrOffset = 0;
-			if (bankswitch==2) {
-				romBankMask=7;
-				romOffset = 0x1c000;
-			} else {
-				romBankMask=3;
-				romOffset = 0xc000;
+			uint32_t addrOffset = 0xfc000000;
+			switch (bankswitch) {
+				case(3):
+					romBankMask = 3;
+					break;
+				case (4):
+					romBankMask = 7;
+					break;
+				case (5):
+					romBankMask = 15;
+					break;
+				case (6):
+					romBankMask = 31;
+					break;
+				case (7):
+					romBankMask = 63;
+					break;
 			}
-			uint32_t enabledBank = 0;
-			while ((bankswitch==2)||(bankswitch==4)) {
-				pins=gpio_get_all();
-				//Ena_bank=((pins & FLAG_MASK)>>FCE0_PIN);	
-				enabledBank=(pins & FLAG_MASK);	
+			romOffset = (romBankMask * 0x4000);
+			while (bankswitch > 0) {
+				pins = gpio_get_all();
 				addr = (pins & BUS_PIN_MASK);
-				switch (enabledBank) {
-			//      case 0b1111: break;
-					case 0xf000000: break;
-			//    	case 0b1110:
-					case 0xe000000:
-					/////////////////// $8000 /////////////////// 
-			//    	case 0b1101: 	
-					case 0xd000000: 	
-					/////////////////// $A000 /////////////////// 
+				if ((pins & FLAG_MASK) != 0x0f000000) {
+					if (addr < 0x4000) {
+						addr += romOffset;
 						SET_DATA_MODE_OUT;
-						gpio_put_masked(DATA_PIN_MASK,ROM[addr+romOffset]<<16);
+						gpio_put_masked(DATA_PIN_MASK,
+							*((BYTE*)(sectorMap[(addr >> 9)] + (addr & 0x1ff))) << 16);
 						/*
 						Wait for the cycle to complete before relasing the data. If we
 						release it to soon the data is intermittantly missed. This caused 
@@ -305,19 +311,15 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 							pins--;
 						}
 						SET_DATA_MODE_IN;      
-						break;
-			//	   	case 0b1011: 	
-					case 0xb000000: 	
-					/////////////////// $C000 /////////////////// 
-			//	   	case 0b0111: 	
-					case 0x7000000: 	
-					/////////////////// $E000 /////////////////// 
-						if (addr>=0x7fc0) {
+					} else {
+						if (addr >= 0x7fc0) {
 							bank=((addr & romBankMask));
-							addrOffset = lookup_bank[bank] - 0x4000;
+							addrOffset = ((bank * 0x4000) - 0x4000);
 						}
+						addr += addrOffset;
 						SET_DATA_MODE_OUT;
-						gpio_put_masked(DATA_PIN_MASK,ROM[addr+addrOffset]<<16);
+						gpio_put_masked(DATA_PIN_MASK,
+							*((BYTE*)(sectorMap[(addr >> 9)] + (addr & 0x1ff))) << 16);
 						/*
 						Wait for the cycle to complete before relasing the data. If we
 						release it to soon the data is intermittantly missed. This caused 
@@ -329,70 +331,64 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 						}
 						// wait for the bus to be released
 						SET_DATA_MODE_IN;   
-						break;
-				}	
+					}
+				}
 			}
-		} else if (bankswitch==3) {
-			uint32_t enableBank=0;
+		} else if (bankswitch == 2) {
+			otherCpuPaused = true;
+			multicore_lockout_start_blocking();
 			bank=1;
 			uint32_t addrOffset = 0x0;
-			while (bankswitch==3) {
+			while (bankswitch > 0) {
 				pins=gpio_get_all();
 				addr = (pins & BUS_PIN_MASK);
-				if ((pins & FLAG_MASK)!=0x0f000000) {
-					if (addr<0x4000) {
+				if ((pins & FLAG_MASK) != 0xf000000) {
+					if (addr < 0x4000) {
 						SET_DATA_MODE_OUT;
-						gpio_put_masked(DATA_PIN_MASK, ROM[addr] << 16);
+						gpio_put_masked(DATA_PIN_MASK,
+							*((BYTE*)(sectorMap[(addr >> 9)] + (addr & 0x1ff))) << 16);
 						SET_DATA_MODE_IN;
 					} else { 
-						switch (pins & 0x00007ff0) {
-							case (0x7f80):
-								SET_DATA_MODE_OUT;
-								gpio_put_masked(DATA_PIN_MASK, 0);
-								/*
-								Wait for the cycle to complete before relasing the data. If we
-								release it to soon the data is intermittantly missed. This caused 
-								many cartridges to be flaky. We don't need more CPU sppeed, just 
-								the waiting works fine.
-								*/
-								while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
-									pins--;
-								}
-								SET_DATA_MODE_IN;
-								break;
-							case (0x7f90):
-								bank = 1;
-								addrOffset = 0;
-								break;
-							case (0x7fa0) : 
-								bank = 2;
-								addrOffset = 0x4000;
-								break;
-							case (0x7fb0):
-								bank = 3;
-								addrOffset = (uint32_t)(2 * 0x4000);
-								break;
-							default:
-								SET_DATA_MODE_OUT;
-								gpio_put_masked(DATA_PIN_MASK, ROM[addr + addrOffset] << 16);
-								/*
-								Wait for the cycle to complete before relasing the data. If we
-								release it to soon the data is intermittantly missed. This caused 
-								many cartridges to be flaky. We don't need more CPU sppeed, just 
-								the waiting works fine.
-								*/
-								while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
-									pins--;
-								}
-								SET_DATA_MODE_IN;
-								break;
+						if (addr < 0x7f80) {
+							addr += addrOffset;
+							SET_DATA_MODE_OUT;
+							gpio_put_masked(DATA_PIN_MASK,
+								*((BYTE*)(sectorMap[(addr >> 9)] + (addr & 0x1ff))) << 16);
+							/*
+							Wait for the cycle to complete before relasing the data. If we
+							release it to soon the data is intermittantly missed. This caused 
+							many cartridges to be flaky. We don't need more CPU sppeed, just 
+							the waiting works fine.
+							*/
+							while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
+								pins--;
+							}
+							SET_DATA_MODE_IN;
+						}
+						else if (addr < 0x7f90) {
+							SET_DATA_MODE_OUT;
+							gpio_put_masked(DATA_PIN_MASK, 0);
+							/*
+							Wait for the cycle to complete before relasing the data. If we
+							release it to soon the data is intermittantly missed. This caused 
+							many cartridges to be flaky. We don't need more CPU sppeed, just 
+							the waiting works fine.
+							*/
+							while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
+								pins--;
+							}
+							SET_DATA_MODE_IN;
+						} else if (addr < 0x7fa0) {
+							bank = 1;
+							addrOffset = 0;
+						} else if (addr < 0x7fb0) { 
+							bank = 2;
+							addrOffset = 0x4000;
+						} else if (addr < 0x7fc0) {
+							bank = 3;
+							addrOffset = (uint32_t)(2 * 0x4000);
 						}
 					}
-				} else {
-					// This code doesn't do anything but without it the loop fails
-					// and the cart doesn't work. It must be an optimizer issue or 
-					// loop speed issue.
-					uint32_t bankaddr1 = (pins & 0x00007f00);
 				}
 			}
 		}
@@ -401,8 +397,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 			reset();
 			while (bankswitch == -1) {
 				pins=gpio_get_all();
-				Ena_bank=((pins & FLAG_MASK)>>FCE0_PIN);	
-				if (Ena_bank == 0b1110) {
+				if ((pins & FLAG_MASK) != 0x0f000000) {
 					addr = (pins & BUS_PIN_MASK);
 					SET_DATA_MODE_OUT;
 					switch (addr) {
@@ -426,13 +421,12 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 						pins--;
 					}
 					SET_DATA_MODE_IN;
-				} else {
-					// This code doesn't do anything but without it the loop fails
-					// and the cart doesn't work. It must be an optimizer issue or 
-					// loop speed issue.
-					uint32_t bankaddr1 = (pins & 0x00007f00);
 				}
 			}
+		}
+		if (otherCpuPaused) {
+			otherCpuPaused = false;
+			multicore_lockout_end_blocking();
 		}
 	}
 }
@@ -664,17 +658,18 @@ int filesize(char *filename) {
 
 	f_read(&fil,dst,17,&br);
 	bksw=1;
-    if (romsize>(32*1024)) {
-		bksw=2;
-		if (romsize<128*1024) bksw=4;
-		/*
-		Test for Magic Number of the Activision PCB cart bank switching.
-		These only support four banks of 16k so limit the size check.
-		*/
-    	if (((tmp[0]==0x55) && (tmp[1]==0xAA) || (memcmp(tmp, "COPYRIGHT SOUNDIC", 17) == 0))
-			&& (romsize <= 64*1024)) bksw=3; 
-	
-	}
+    if (romsize > (32*1024)) bksw=3;
+	if (romsize > 64*1024) bksw=4;
+	if (romsize > 128*1024) bksw=5;
+	if (romsize > 256*1024) bksw=6;
+	if (romsize > 512*1024) bksw=7;
+	/*
+	Test for Magic Number of the Activision PCB cart bank switching.
+	These only support four banks of 16k so limit the size check.
+	*/
+	if ((((tmp[0]==0x55) && (tmp[1]==0xAA)) || (memcmp(tmp, "COPYRIGHT SOUNDIC", 17) == 0))
+		&& (romsize <= 64*1024)) bksw=2; 
+
 //	error(bksw);
 
 closefile:
@@ -741,17 +736,26 @@ int load_file(char *filename) {
 	}
 	// ROM[6002+45]='r';
     // sleep_ms(600);	  
-	unsigned char *dst = &ROM[0];
+//	unsigned char *dst = &ROM[0];
 	// read the file to flash RAM
-	if (f_read(&fil, dst, sizeof(ROM)-1, &br) != FR_OK) {
+//	if (f_read(&fil, dst, sizeof(ROM)-1, &br) != FR_OK) {
 	//	ROM[6002+30]='!';
 	 	//multicore_lockout_end_blocking();	
-		error(3);
-	}
+//		error(3);
+//	}
    //ROM[6002+46]='w';
 closefile:
+//	f_close(&fil);
+//	f_open(&fil, filename, FA_READ);
+//	sectorMapping.fileInfo = &fil;
+//	sectorMapping.fatFs = &FatFs;
+//	UINT br2 = 0;
+	f_map_sectors(
+		&fil,
+		&sectorMap[0],
+		f_size(&fil)
+	);
 	f_close(&fil);
-	    
 cleanup:
 	f_mount(0, "", 1);
 
@@ -921,7 +925,11 @@ void LoadGame(){
 	    int br=load_file(path);  // load rom in files[]
 		cartLoading = false;
 
-		while(1);    
+		multicore_lockout_victim_init();
+		while(1) {
+			sleep_ms(10000000);
+		}
+		multicore_lockout_victim_deinit();
   }
   
 }

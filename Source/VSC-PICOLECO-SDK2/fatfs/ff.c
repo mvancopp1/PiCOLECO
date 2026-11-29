@@ -22,7 +22,7 @@
 #include <string.h>
 #include "ff.h"			/* Declarations of FatFs API */
 #include "diskio.h"		/* Declarations of device I/O functions */
-
+#include "pico/stdlib.h"
 
 /*--------------------------------------------------------------------------
 
@@ -441,8 +441,6 @@ typedef struct {
 /* Macros for table definitions */
 #define MERGE_2STR(a, b) a ## b
 #define MKCVTBL(hd, cp) MERGE_2STR(hd, cp)
-
-
 
 
 /*--------------------------------------------------------------------------
@@ -3904,9 +3902,6 @@ FRESULT f_open (
 	LEAVE_FF(fs, res);
 }
 
-
-
-
 /*-----------------------------------------------------------------------*/
 /* Read File                                                             */
 /*-----------------------------------------------------------------------*/
@@ -4003,7 +3998,66 @@ FRESULT f_read (
 	LEAVE_FF(fs, FR_OK);
 }
 
+/*-----------------------------------------------------------------------*/
+/* Map File Sectors                                                            */
+/*-----------------------------------------------------------------------*/
 
+FRESULT f_map_sectors (
+	FIL* fp, 	/* Open file to be read */
+	uint32_t* mapbuffer,	/* Data buffer to store the mapped sectors */
+	UINT btr	/* Number of bytes to read */
+)
+{
+	FATFS* fs;
+	FRESULT res;
+	DWORD clst;
+	LBA_t sect;
+	FSIZE_t remain;
+	UINT mapindex = 0;
+
+	res = validate(&fp->obj, &fs);				/* Check validity of the file object */
+	if (res != FR_OK || (res = (FRESULT)fp->err) != FR_OK) LEAVE_FF(fs, res);	/* Check validity */
+	if (!(fp->flag & FA_READ)) LEAVE_FF(fs, FR_DENIED); /* Check access mode */
+	remain = fp->obj.objsize - fp->fptr;
+	if (btr > remain) btr = (UINT)remain;		/* Truncate btr by remaining bytes */
+
+	while (btr > 0) {		/* Repeat until btr bytes read */
+		if (fp->fptr == 0) {			/* On the top of the file? */
+			clst = fp->obj.sclust;		/* Follow cluster chain from the origin */
+		} else {						/* Middle or end of the file */
+#if FF_USE_FASTSEEK
+			if (fp->cltbl) {
+				clst = clmt_clust(fp, fp->fptr);	/* Get cluster# from the CLMT */
+			} else
+#endif
+			{
+				clst = get_fat(&fp->obj, fp->clust);	/* Follow cluster chain on the FAT */
+			}
+		}
+		if (clst < 2) ABORT(fs, FR_INT_ERR);
+		if (clst == 0xFFFFFFFF) ABORT(fs, FR_DISK_ERR);
+		fp->clust = clst;				/* Update current cluster */
+		sect = clst2sect(fs, fp->clust);	/* Get current sector */
+		if (sect == 0) ABORT(fs, FR_INT_ERR);
+		for (UINT i = 0; i < (fp->obj.fs->csize); i++) {
+			uint32_t location = disk_get_physical_sector_location(
+				fs->pdrv, sect);
+			mapbuffer[mapindex++] = location;
+			fp->sect = sect;
+			if (btr >= SS(fs)) {
+				btr -= SS(fs);
+				fp->fptr += SS(fs);
+			} else {
+				fp->fptr += btr;
+				btr = 0;
+				break;
+			}
+			sect++;
+			location += SS(fs);
+		}
+	}
+	LEAVE_FF(fs, FR_OK);
+}
 
 
 #if !FF_FS_READONLY

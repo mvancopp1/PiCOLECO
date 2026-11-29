@@ -91,14 +91,15 @@ int main(void)
   // overclocking isn't necessary for most functions - but XEGS carts weren't working without it
 	// I guess we might as well have it on all the time.
   /*
-  If we overclock the CPU above 225mhz we should consider increasing the voltage slightly.
-  We don't need much of an overclack. Most instabilities were around not keeping the
-  data on bus long enough in the _not_in_flash function (see comments).
-  200Mhz runs all carts tested 100% stable.
+  If we overclock the CPU above 225mhz we should increase the voltage slightly.
+  We don't need much of an overclock when running from RAM but we are now
+  running the cart straight from flash, which much slower. We need more overclock
+  to compensate for this speed loss.
+  225Mhz runs all carts tested 100% stable, with voltage increase.
   */
-  //vreg_set_voltage(VREG_VOLTAGE_1_30);
-  //sleep_ms(10);
-	set_sys_clock_khz(200000, true);
+  vreg_set_voltage(VREG_VOLTAGE_1_20);
+  sleep_ms(10);
+	set_sys_clock_khz(230000, true);
   sleep_ms(10);
       
   stdio_init_all();   // for serial output, via printf()

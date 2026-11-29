@@ -80,6 +80,20 @@ DRESULT disk_read (
 }
 
 
+/*-----------------------------------------------------------------------*/
+/* Get Sector Physical Location(s)                                                        */
+/*-----------------------------------------------------------------------*/
+
+uint32_t disk_get_physical_sector_location (uint8_t pdrv, LBA_t sector)
+{
+	if (pdrv == 0)
+	{
+		return fatfs_get_physical_location(sector);
+	}
+
+	return 0;
+}
+
 
 /*-----------------------------------------------------------------------*/
 /* Write Sector(s)                                                       */

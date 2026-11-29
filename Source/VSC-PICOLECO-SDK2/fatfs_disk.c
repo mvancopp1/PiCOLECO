@@ -75,6 +75,16 @@ uint32_t fatfs_disk_read(uint8_t* buff, uint32_t sector, uint32_t count)
     return RES_OK;
 }
 
+uint32_t fatfs_get_physical_location(uint32_t sector)
+{	
+//	printf("fatfs_disk_read sector=%d, count=%d\n", sector, count);
+    if (!flashfs_is_mounted) return 0;
+    if (sector < 0 || sector >= SECTOR_NUM)
+			return 0;
+
+    return flash_fs_get_FAT_sector_location(sector);
+}
+
 uint32_t fatfs_disk_write(const uint8_t* buff, uint32_t sector, uint32_t count)
 {
 // 	printf("fatfs_disk_write sector=%d, count=%d\n", sector, count);

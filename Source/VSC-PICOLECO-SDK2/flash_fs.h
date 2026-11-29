@@ -29,5 +29,7 @@ void flash_fs_sync();
 void flash_fs_read_FAT_sector(uint16_t fat_sector, void *buffer);
 void flash_fs_write_FAT_sector(uint16_t fat_sector, const void *buffer);
 bool flash_fs_verify_FAT_sector(uint16_t fat_sector, const void *buffer);
+uint32_t flash_sector_location(uint16_t sector, uint8_t offset);
+uint32_t flash_fs_get_FAT_sector_location(uint16_t fat_sector);
 
 #endif

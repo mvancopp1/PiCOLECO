@@ -67,7 +67,7 @@ add_custom_command(
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../cvbasic/splash.bas
     COMMAND ${CMAKE_COMMAND} -E echo "compiling... splash.bas"
     COMMAND cd ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic
-    COMMAND cvbasic.exe ${CMAKE_CURRENT_SOURCE_DIR}/../cvbasic/splash.bas 
+    COMMAND ./cvbasic.exe ${CMAKE_CURRENT_SOURCE_DIR}/../cvbasic/splash.bas 
         ${CMAKE_CURRENT_SOURCE_DIR}/../cvbasic/splash.asm
     COMMAND ${CMAKE_COMMAND} -E echo "assembling... splash.asm"
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic/gasm80.exe 
@@ -89,7 +89,7 @@ add_custom_command(
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../cvbasic/splash.bas
     COMMAND ${CMAKE_COMMAND} -E echo "compiling... splash.bas for pencil"
     COMMAND cd ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic
-    COMMAND cvbasic.exe --pencil ${CMAKE_CURRENT_SOURCE_DIR}/../cvbasic/splash.bas 
+    COMMAND ./cvbasic.exe --pencil ${CMAKE_CURRENT_SOURCE_DIR}/../cvbasic/splash.bas 
         ${CMAKE_CURRENT_SOURCE_DIR}/../cvbasic/splash_pencil.asm
     COMMAND ${CMAKE_COMMAND} -E echo "assembling... splash_pencil.asm"
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic/gasm80.exe 
@@ -112,9 +112,11 @@ add_executable(PICOLECO_cart_Pencil)
 # 16megs of flash on purple pico clones
 target_compile_definitions(PICOLECO_cart PRIVATE
     PICO_FLASH_SIZE_BYTES=16777216
+#    PICO_FLASH_SIZE_BYTES=4194304
 )
 target_compile_definitions(PICOLECO_cart_Pencil PRIVATE
     PICO_FLASH_SIZE_BYTES=16777216
+#    PICO_FLASH_SIZE_BYTES=4194304
     pencil=1
 )
 #target_compile_options(PICOLECO_cart PRIVATE "-Os")
