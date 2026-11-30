@@ -185,7 +185,6 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
     char dataWrite=0;
     uint32_t pins;
     uint8_t bank=0;
-	bool	otherCpuPaused = false;
 
     gpio_set_dir_in_masked(ALWAYS_IN_MASK);
     // Initial conditions
@@ -247,8 +246,6 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 		}	  // game choosen at this point!
 
 		while (bankswitch == 1) {
-			otherCpuPaused = true;
-			multicore_lockout_start_blocking();
 			pins=gpio_get_all();
 			if ((pins & FLAG_MASK) != 0x0f000000) {
 				addr = (pins & BUS_PIN_MASK);
@@ -268,8 +265,6 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 			}  	
 		}	  
 		if ((bankswitch >= 3) && (bankswitch <= 7)) { //MegaCarts
-			otherCpuPaused = true;
-			multicore_lockout_start_blocking();
 			bank=0;
 			uint32_t romBankMask = 0;
 			uint32_t romOffset = 0;
@@ -335,8 +330,6 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 				}
 			}
 		} else if (bankswitch == 2) {
-			otherCpuPaused = true;
-			multicore_lockout_start_blocking();
 			bank=1;
 			uint32_t addrOffset = 0x0;
 			while (bankswitch > 0) {
@@ -423,10 +416,6 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 					SET_DATA_MODE_IN;
 				}
 			}
-		}
-		if (otherCpuPaused) {
-			otherCpuPaused = false;
-			multicore_lockout_end_blocking();
 		}
 	}
 }
