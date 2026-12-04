@@ -42,7 +42,7 @@
 #include "tusb.h"
 #include "ff.h"
 #include "fatfs_disk.h"
-
+#include "ctype.h"
 // Pico pin usage definitions
 
 #define A0_PIN    0
@@ -147,15 +147,24 @@ int lastpos;
 volatile bool cartLoading = false;
 volatile int tmpBankSwitch = 0;
 volatile int bankswitch = 0;
+FRESULT writeConfigValues(const char *filename);
+
 
 uint32_t sectorMap[((1024*1024)/512)];
+
+struct configData {
+	bool skipSplash;
+	bool rememberLastCart;
+	char lastCart[255];
+};
+struct configData config = {false, false, ""};
+
 
 
 ////////////////////////////////////////////////////////////////////////////////////
 //                     Error(N)
 ////////////////////////////////////////////////////////////////////////////////////
 void error(int numblink){
- 	multicore_lockout_start_blocking();	
 
 	gpio_set_dir(PICO_DEFAULT_LED_PIN,GPIO_OUT);
   while(1){
@@ -184,7 +193,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
     uint32_t addr;
     char dataWrite=0;
     uint32_t pins;
-    uint8_t bank=0;
+    uint32_t bank=0;
 
     gpio_set_dir_in_masked(ALWAYS_IN_MASK);
     // Initial conditions
@@ -265,10 +274,14 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 			}  	
 		}	  
 		if ((bankswitch >= 3) && (bankswitch <= 7)) { //MegaCarts
-			bank=0;
+			/*
+			The upper, switchable bank, must default to 1 for Donkey Kong 3 to work.
+			Other carts do not seem to depend on a default.
+			*/
+			bank=1;
 			uint32_t romBankMask = 0;
 			uint32_t romOffset = 0;
-			uint32_t addrOffset = 0xfc000000;
+			uint32_t addrOffset = 0x00000000;
 			switch (bankswitch) {
 				case(3):
 					romBankMask = 3;
@@ -309,7 +322,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 					} else {
 						if (addr >= 0x7fc0) {
 							bank=((addr & romBankMask));
-							addrOffset = ((bank * 0x4000) - 0x4000);
+							addrOffset = (uint32_t)((uint32_t)(bank - 1) * (uint32_t)0x4000);
 						}
 						addr += addrOffset;
 						SET_DATA_MODE_OUT;
@@ -327,6 +340,11 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 						// wait for the bus to be released
 						SET_DATA_MODE_IN;   
 					}
+				} else {
+					// This code doesn't do anything but without it the loop fails
+					// and the cart doesn't work. It must be an optimizer issue or 
+					// loop speed issue.
+					uint32_t bankaddr1 = (pins & 0x00007f00);
 				}
 			}
 		} else if (bankswitch == 2) {
@@ -426,8 +444,6 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 ////////////////////////////////////////////////////////////////////////////////////    
 void flexible_reset(uint loop_count) {
    
-	//multicore_lockout_start_blocking();	
-
 	if (loop_count > 0) {
 		for (int i=0;i<6;i++) {
 			//while (((gpio_get_all() & FLAG_MASK)>>FCE0_PIN)!=0b1111);
@@ -437,11 +453,9 @@ void flexible_reset(uint loop_count) {
 			SET_DATA_MODE_IN;
 		}
 	}
-//  multicore_lockout_end_blocking();
-}       
+}
 
-void reset()
-{
+void reset() {
 	flexible_reset(3);
 }
 
@@ -576,6 +590,7 @@ int search_directory(char *path, char *search) {
 int read_directory(char *path) {
 	int ret = 0;
 	num_dir_entries = 0;
+	memset(&files[0], 0, sizeof(files));
 	DIR_ENTRY *dst = (DIR_ENTRY *)&files[0];
 
     if (!fatfs_is_mounted())
@@ -621,11 +636,12 @@ int read_directory(char *path) {
 	return ret;
 }
 
-int filesize(char *filename) {
+int filesize_ext(char *filename, bool no_led_error) {
 
 	FATFS FatFs;
 	int car_file = 0;
 	UINT br = 0;
+	int byteslong = 0;
 
 	if (f_mount(&FatFs, "", 1) != FR_OK) {
 		error(1);
@@ -634,13 +650,12 @@ int filesize(char *filename) {
 
 	FIL fil;
 	if (f_open(&fil, filename, FA_READ) != FR_OK) {
-		sleep_ms(10000);
-		error(2);
+		if (!no_led_error)	error(2);
 		goto cleanup;
 	}
 
 	//int bytes_to_read = 128 * 1024;
-	int byteslong = f_size(&fil);
+	byteslong = f_size(&fil);
 	romsize=byteslong;
 	char tmp[17]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
     unsigned char *dst = &tmp[0];
@@ -657,7 +672,7 @@ int filesize(char *filename) {
 	These only support four banks of 16k so limit the size check.
 	*/
 	if ((((tmp[0]==0x55) && (tmp[1]==0xAA)) || (memcmp(tmp, "COPYRIGHT SOUNDIC", 17) == 0))
-		&& (romsize <= 64*1024)) bksw=2; 
+		&& (romsize <= 64*1024) && (romsize > 32*1024)) bksw=2; 
 
 //	error(bksw);
 
@@ -667,6 +682,10 @@ cleanup:
 	f_mount(0, "", 1);
 
 	return byteslong;
+}
+
+int filesize(char *filename) {
+	return filesize_ext(filename, false);
 }
 
 
@@ -701,54 +720,34 @@ cleanup:
 	return bw;
 }
 
-
-/* load file in  ROM */
-
+/////////////////////////////////////////////////////////////////////////////////
+//
+// load file in  ROM 
+//
+/////////////////////////////////////////////////////////////////////////////////
 int load_file(char *filename) {
 	FATFS FatFs;
 	UINT br = 0;
 	UINT bw = 0;
 
-	/*
-	Pause other CPU when update the cartridge space.
-	*/
-	//multicore_lockout_start_blocking();	
-
 	if (f_mount(&FatFs, "", 1) != FR_OK) {
-	 	//multicore_lockout_end_blocking();	
 		error(1);
 	}
 	FIL fil;
 	if (f_open(&fil, filename, FA_READ) != FR_OK) {
-	 	//multicore_lockout_end_blocking();	
 		error(2);
 	}
-	// ROM[6002+45]='r';
-    // sleep_ms(600);	  
-//	unsigned char *dst = &ROM[0];
-	// read the file to flash RAM
-//	if (f_read(&fil, dst, sizeof(ROM)-1, &br) != FR_OK) {
-	//	ROM[6002+30]='!';
-	 	//multicore_lockout_end_blocking();	
-//		error(3);
-//	}
-   //ROM[6002+46]='w';
 closefile:
-//	f_close(&fil);
-//	f_open(&fil, filename, FA_READ);
-//	sectorMapping.fileInfo = &fil;
-//	sectorMapping.fatFs = &FatFs;
-//	UINT br2 = 0;
+	br = f_size(&fil);
 	f_map_sectors(
 		&fil,
 		&sectorMap[0],
-		f_size(&fil)
+		br
 	);
 	f_close(&fil);
 cleanup:
 	f_mount(0, "", 1);
 
- 	//multicore_lockout_end_blocking();	
 	return br;
 }
 
@@ -761,7 +760,7 @@ void filelist(DIR_ENTRY* en,int da, int a)
   char longfilename[32];
   char tmp[32];
 
-
+  memset(&ROM[6002],32,32*20);
   for(int i=0;i<32*20;i++) ROM[6002+i]=0;
     for(int n = 0;n<(a-da);n++) {
 		memset(longfilename,0,32);
@@ -794,7 +793,7 @@ void filelist(DIR_ENTRY* en,int da, int a)
 		strcpy((char*)&nomefiles[32*n], longfilename);
 	}
 	//ROM[7130]=da;ROM[7131]=a;ROM[7132]=num_dir_entries;
-  }
+}
 
 ////////////////////////////////////////////////////////////////////////////////////
 //                     ColecoMenu
@@ -808,34 +807,32 @@ void colecoMenu(int tipo) { // 1=start,2=next page, 3=prev page, 4=dir up
  switch (tipo) {
     case 1:
     /////////////////// TIPO 1 /////////////////// 
-      ret = read_directory(curPath);
-		  if (!(ret)) error(1);
-		  maxfile=20;
-		  if (maxfile>num_dir_entries) maxfile=num_dir_entries;
-		  filea=fileda+maxfile;
-		  filelist((DIR_ENTRY *)&files[0],fileda,filea);
-		  //sleep_ms(1400);
-
-      break;
+    	ret = read_directory(curPath);
+		if (!(ret)) error(1);
+		maxfile=20;
+		if (maxfile>num_dir_entries) maxfile=num_dir_entries;
+		filea=fileda+maxfile;
+		filelist((DIR_ENTRY *)&files[0],fileda,filea);
+		//sleep_ms(1400);
+		break;
     case 2: 	
 /////////////////// TIPO 2 /////////////////// 
-	 if (filea<num_dir_entries) {
-        maxfile=20;
-		    if ((filea+maxfile)>num_dir_entries) maxfile=num_dir_entries-filea;
-   	    fileda=filea;
-		    filea=fileda+maxfile;
-    		filelist((DIR_ENTRY *)&files[0],fileda,filea); 
-      }
-      break;
+		if (filea<num_dir_entries) {
+			maxfile=20;
+			if ((filea+maxfile)>num_dir_entries) maxfile=num_dir_entries-filea;
+			fileda=filea;
+			filea=fileda+maxfile;
+			filelist((DIR_ENTRY *)&files[0],fileda,filea); 
+    	}
+      	break;
     case 3:    
 	 /////////////////// TIPO 3 /////////////////// 
-   	  if (fileda>=20) {
-  	    fileda=fileda-20;
-		    filea=fileda+20;
-		    filelist((DIR_ENTRY *)&files[0],fileda,filea);	
-	    }
-	   
-    break;
+		if (fileda>=20) {
+			fileda=fileda-20;
+				filea=fileda+20;
+				filelist((DIR_ENTRY *)&files[0],fileda,filea);	
+			}
+		break;
   }
 }
 ////////////////////////////////////////////////////////////////////////////////////
@@ -853,15 +850,10 @@ void DirUp() {
 //                     LOAD Game
 ////////////////////////////////////////////////////////////////////////////////////
 void LoadGame(){ 
-  int numfile=0;
-  int numErr=0;
-  int romLen=0;
-  char longfilename[32];
-  
-  char firstbyte=0x0;
+	int numfile=0;
+	char longfilename[33];
 
-    numfile=ROM[0xf001]+fileda-1;    
-	
+    numfile=ROM[0xf001]+fileda-1;
 	DIR_ENTRY *entry = (DIR_ENTRY *)&files[0];
     
 	strcpy(longfilename,entry[numfile].long_filename);
@@ -877,6 +869,7 @@ void LoadGame(){
 		strcat(path,curPath);
 		strcat(path, "/");
 		strcat(path,longfilename);
+
    		for (int i=0;i<sizeof(path);i++) ROM[6002+i]=path[i];
 		romsize=filesize(path);
 		char str[8];
@@ -894,6 +887,15 @@ void LoadGame(){
 		} else if (bksw==4) {
 			ROM[6002+42]='B';
 			ROM[6002+43]='4';
+		} else if (bksw==5) {
+			ROM[6002+42]='B';
+			ROM[6002+43]='5';
+		} else if (bksw==6) {
+			ROM[6002+42]='B';
+			ROM[6002+43]='6';
+		} else if (bksw==7) {
+			ROM[6002+42]='B';
+			ROM[6002+43]='7';
 		} else {
 			ROM[6002+42]='N';
 			ROM[6002+43]='B';
@@ -903,31 +905,139 @@ void LoadGame(){
 		Pause long enough to read Coleco screen in case info 
 		needed for debugging/issue reproduction.
 		*/
-		//sleep_ms(500);
+		//sleep_ms(2500);
 	
+		/*
+		Save the last cart path to the configuration file so it can be remembered on next boot.
+		*/
+		strcpy(config.lastCart, path);
+		/*
+		We must stop core1 to write the file otherwise it crashes.
+		*/
+		multicore_reset_core1();
+		writeConfigValues("/picoleco.cfg");
 		/*
 		Set to an invalid rom type so the _not_in_rom will not
 		process data requests while loading.
 		*/
 	    tmpBankSwitch = bksw;
 		bankswitch = -1;
+		multicore_launch_core1(core1_main);
 	    int br=load_file(path);  // load rom in files[]
 		cartLoading = false;
 
-		multicore_lockout_victim_init();
 		while(1) {
 			sleep_ms(10000000);
 		}
-		multicore_lockout_victim_deinit();
   }
   
 }
+
+//////////////////////////////////////////////////////////////////////////
+// Read the configuration values
+//////////////////////////////////////////////////////////////////////////
+FRESULT readConfigValues(const char *filename, struct configData *config) {
+    FATFS fs;
+    FIL fil;
+    FRESULT fr;
+
+	if (!fatfs_is_mounted()) {
+    	mount_fatfs_disk();
+	}
+    
+	fr = f_mount(&fs, "", 1);
+    if (fr != FR_OK) {
+        return FR_NO_FILESYSTEM;
+    }
+
+    // 2. Open the file for reading
+    fr = f_open(&fil, filename, FA_READ);
+    if (fr != FR_OK) {
+        f_unmount("");
+        return FR_NO_FILE;
+    }
+	fil.fptr = 0;  // Ensure we start reading from the beginning of the file
+
+    // 3. Read the file in chunks (or use f_gets() for line-by-line text)
+    char buffer[320];
+	memset(buffer, 0, sizeof(buffer));
+
+	config->skipSplash = false;
+	config->rememberLastCart = false;
+
+    while (f_gets(buffer, sizeof(buffer) - 1, &fil) != NULL) {
+		buffer[strcspn(buffer, "\r\n")] = '\0';
+		for (int i = 0; buffer[i] != '\0'; i++) {
+        	buffer[i] = (char)tolower((unsigned char)buffer[i]);
+		}
+		if (strcmp(buffer, "skipsplash=true") == 0) {
+			config->skipSplash = true;
+		} else if (strcmp(buffer, "rememberlastcart=true") == 0) {
+			config->rememberLastCart = true;
+		} else if (memcmp(buffer, "lastcart=", 9) == 0) {
+			strncpy(config->lastCart, buffer + 9, sizeof(config->lastCart) - 1);
+			config->lastCart[sizeof(config->lastCart) - 1] = '\0';
+		}
+    }
+
+    // 4. Close the file and unmount when done
+    f_close(&fil);
+    f_mount(&fs, "", 0);
+
+    return FR_OK;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// Write the configuration values
+//////////////////////////////////////////////////////////////////////////
+FRESULT writeConfigValues(const char *filename) {
+    FATFS fs;
+    FIL fil;
+    FRESULT fr;
+
+	if (!fatfs_is_mounted()) {
+    	mount_fatfs_disk();
+	}
+
+	fr = f_mount(&fs, "", 1);
+    if (fr != FR_OK) {
+        return FR_NO_FILESYSTEM;
+    }
+
+    // 2. Open the file for writing (create if it doesn't exist)
+    fr = f_open(&fil, filename, FA_CREATE_ALWAYS | FA_WRITE);
+    if (fr != FR_OK) {
+	    f_mount(&fs, "", 1);
+        return FR_NO_FILE;
+    }
+
+    // 3. Read the file in chunks (or use f_gets() for line-by-line text)
+    char buffer[512];
+	buffer[0] = '\0';  // Initialize buffer to an empty string
+
+	strcat(buffer, "skipsplash=");
+	strcat(buffer, config.skipSplash ? "true" : "false");
+	strcat(buffer, "\n");
+	strcat(buffer, "rememberlastcart=");
+	strcat(buffer, config.rememberLastCart ? "true" : "false");
+	strcat(buffer, "\n");
+	strcat(buffer, "lastcart=");
+	strcat(buffer, config.lastCart);
+
+	f_write(&fil, buffer, strlen(buffer), NULL);
+    // 4. Close the file and unmount when done
+    f_close(&fil);
+	f_chmod(filename, AM_HID, AM_HID);
+    f_mount(&fs, "", 0);
+
+    return FR_OK;
+}
+
 ////////////////////////////////////////////////////////////////////////////////////
 //                     Colecovision Cart Main
 ////////////////////////////////////////////////////////////////////////////////////
 
-void coleco_cart_main()
-{
+void coleco_cart_main(uint32_t reset_reason) {
     gpio_init_mask(ALL_GPIO_MASK);
 	/* 
 	This is the final cart type desired (zero is the special menu screen type that
@@ -957,6 +1067,11 @@ void coleco_cart_main()
     gpio_set_drive_strength(D7_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
 
 	/*
+	Load the configurationData
+	*/
+	readConfigValues("/picoleco.cfg", &config);
+
+	/*
 	Start the second core so it can start serving the cart memory to the CV
 	*/
 	multicore_launch_core1(core1_main);
@@ -965,12 +1080,40 @@ void coleco_cart_main()
 	*/
    	//memset(ROM,0,BINLENGTH);	
 	memcpy(ROM,_acsplash,sizeof(_acsplash));
+
+	/*
+	See if we are to autostart the last cart that was loaded.
+	If so, load it and wait for the Coleco to reset so it can run the cart.
+	*/
+	if ((config.rememberLastCart) 
+		&& (config.lastCart[0] != 0)
+		&& (reset_reason & VREG_AND_CHIP_RESET_CHIP_RESET_HAD_POR_BITS)) {
+		/*
+		Check if the last cart file exists and has content.
+		*/
+		if (filesize_ext(config.lastCart, true) > 0) {
+			/*
+			Set to an invalid rom type so the _not_in_rom will not
+			process data requests while loading.
+			*/
+			tmpBankSwitch = bksw;
+			bankswitch = -1;
+			int br=load_file(config.lastCart);  // load rom in files[]
+			cartLoading = false;
+
+			while(1) {
+				sleep_ms(10000000);
+			}
+		}
+	}
+
 	curPath[0]=0;
 	fileda=0;
 	/*
 	We are done loading the final cart so set the flag so the WaitForReset 
 	cart will reset the CV
 	*/
+	ROM[0x5999]=0;
 	cartLoading = false;
 
 	// Initial conditions 
@@ -980,46 +1123,68 @@ void coleco_cart_main()
 
 		if ((cmd>0)&&!(cmd_executing)&&(bankswitch==0)) {
 		switch (cmd) {
-		case 1:  // read file list
-			cmd_executing=true;
-			ROM[0xf000]=0;
-			ROM[5999]=0;
-			fileda=0;
-			colecoMenu(1);
-			ROM[5999]=1;
-			break;
-		case 2:  // run file list
-			cmd_executing=true;
-			ROM[0xf000]=0;
-			ROM[5999]=0;
-			LoadGame();
-			ROM[5999]=1;
-			break;
-		case 3:  // next page
-			sleep_ms(200);
-			cmd_executing=true;
-			ROM[0xf000]=0;
-			ROM[5999]=0;
-			colecoMenu(2);
-			ROM[5999]=1;
-			break;
-		case 4:  // prev page
-			cmd_executing=true;
-			ROM[0xf000]=0;
-			ROM[5999]=0;
-			colecoMenu(3);
-			ROM[5999]=1;
-			break;
-		case 5:  // up dir
-			cmd_executing=true;
-			ROM[0xf000]=0;
-			ROM[5999]=0;
-			DirUp();
-			fileda=lastpos;
-			colecoMenu(1);
-			ROM[5999]=1;
-			break;
-		}     
+			case 1:  // read file list
+				cmd_executing=true;
+				ROM[5999]=0;
+				ROM[0xf000]=0;
+				fileda=0;
+				colecoMenu(1);
+				ROM[5999]=1;
+				break;
+			case 2:  // run file list
+				cmd_executing=true;
+				ROM[5999]=0;
+				ROM[0xf000]=0;
+				LoadGame();
+				ROM[5999]=1;
+				break;
+			case 3:  // next page
+				cmd_executing=true;
+				ROM[5999]=0;
+				ROM[0xf000]=0;
+				colecoMenu(2);
+				ROM[5999]=1;
+				break;
+			case 4:  // prev page
+				cmd_executing=true;
+				ROM[5999]=0;
+				ROM[0xf000]=0;
+				colecoMenu(3);
+				ROM[5999]=1;
+				break;
+			case 5:  // up dir
+				cmd_executing=true;
+				ROM[5999]=0;
+				ROM[0xf000]=0;
+				DirUp();
+				fileda=lastpos;
+				colecoMenu(1);
+				ROM[5999]=1;
+				break;
+			case 6:  // Skip Splash?
+				cmd_executing=true;
+				ROM[5999]=0;
+				ROM[0xf000]=0;
+				ROM[5999]=config.skipSplash ? 121 : 110; // "y" or "n"
+				break;
+			case 7:  // Get Config values?
+				cmd_executing=true;
+				ROM[5999]=0;
+				ROM[0xf000]=0;
+				BYTE value = config.skipSplash ? 0xf0 : 0x01;
+				value |= config.rememberLastCart ? 0x0f : 0x01;
+				ROM[5999]=value;
+				break;
+			case 8:  // Get Config values?
+				cmd_executing=true;
+				ROM[5999]=0;
+				ROM[0xf000]=0;
+				config.skipSplash = (ROM[0xf001] & 0xf0) ? true : false;
+				config.rememberLastCart = (ROM[0xf001] & 0x0f) ? true : false;
+				writeConfigValues("/picoleco.cfg");
+				ROM[5999]=1;
+				break;
+			}     
+		}
 	}
-  }
 }

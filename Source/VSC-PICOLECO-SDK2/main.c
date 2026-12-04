@@ -29,7 +29,7 @@
 #include "hardware/vreg.h"
 #include "hardware/clocks.h"
 #include "pico/multicore.h"
-
+#include "hardware/structs/vreg_and_chip_reset.h"
 
 //void cdc_task(void);
 
@@ -86,10 +86,10 @@ void tud_cdc_rx_cb(uint8_t itf)
 
 int main(void)
 {
-  // Make sure the second CPU is not running the Cart/memory loop.
-  //multicore_reset_core1();
-  // overclocking isn't necessary for most functions - but XEGS carts weren't working without it
-	// I guess we might as well have it on all the time.
+  /*
+  Get the reason for the reset so we can determine if we should autoload the last cart.
+  */
+  uint32_t reset_reason = vreg_and_chip_reset_hw->chip_reset;
   /*
   If we overclock the CPU above 225mhz we should increase the voltage slightly.
   We don't need much of an overclock when running from RAM but we are now
@@ -97,9 +97,9 @@ int main(void)
   to compensate for this speed loss.
   225Mhz runs all carts tested 100% stable, with voltage increase.
   */
-  vreg_set_voltage(VREG_VOLTAGE_1_20);
+  vreg_set_voltage(VREG_VOLTAGE_1_25);
   sleep_ms(10);
-	set_sys_clock_khz(230000, true);
+	set_sys_clock_khz(238000, true);
   sleep_ms(10);
       
   stdio_init_all();   // for serial output, via printf()
@@ -109,7 +109,7 @@ int main(void)
   while(1) {          
     while (to_ms_since_boot(get_absolute_time()) < 300) {
       if ((gpio_get_all()&0x0FFF7FFF))
-        coleco_cart_main();
+        coleco_cart_main(reset_reason);
     }
 
     tusb_init();
