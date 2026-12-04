@@ -1,16 +1,17 @@
 # PiCOLECO
 Colecovision flash multicart based on Pico clone
 
-**NEW** version 1.0a uploaded with partial support for Megacart switch banking roms up to 128kb
+This repository and code version is forked from aotta/PiCOLECO here on GitHub. Aotta deserves much credit and thanks for developing this product and I hope this branch will enhance everyone's enjoyment of it use!
 
-version 1.0c uploaded (fixed sprite bug in Pac-Man Compilation), porting to SDK 2.2 in progress
-
-version 1.0d uploaded (both controller works in file selector menu)
+To help identify this code over other PiColeco operating code the version number will end in "M" and will appear on the Configuration screen within the menu.
 
 PiCOLECO is a multicart DIY yourself based on cheap "purple" Raspberry Pi Pico clone.
-It should works for all roms up to 32k, but there's no enough RAM on Pico to handle 128k or larger multirom.
+It should work for all known Colecovision ROM types:
+  - Standard 32k
+  - Activision 64k carts: Boxxle, Jewel Panic, The Black Onyx,
+  - MegaCart: 128k, 256k, 512k, and 1M are all supported (v3.10M and above).
 
-**WARNING!** "purple" Pico has not the same pinout of original Raspberry "green" ones, you MUST use the clone or you may damage your hardware.
+**WARNING!** "purple" Pico has not the same pinout of original Raspberry "green" ones, you MUST use the clone or you may damage your hardware. **You must use the 16MByte** version of the Purple Pico (the small 8 pin chip will be label "25Q128". The "25Q32" is a 4Mbyte version and will not work properly once you start adding files.
 
 **NOTE** FAT FS used for flash file management is quite simple, you can't use FILENAME LONGER THAN 32 BYTES INCLUDED SUFFIX!!!!! 
 PLEASE RENAME YOUR BIN FILES OR THE GAMES WON'T START AT ALL!!!
