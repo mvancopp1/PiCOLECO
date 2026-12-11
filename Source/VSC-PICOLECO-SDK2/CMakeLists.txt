@@ -27,6 +27,25 @@ set(PICO_BOARD myboard)
 pico_sdk_init()
 
 add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.h"
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.asm
+    COMMAND ${CMAKE_COMMAND} -E echo "assembling... savingmsgscreen.asm"
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic/gasm80.exe
+        ${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.asm 
+        -o ${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.bin 
+    COMMAND ${CMAKE_COMMAND} -E echo "completed assembling... savingmsgscreen.asm"
+    COMMAND ${CMAKE_COMMAND} -E echo "converting to header... savingmsgscreen.bin"
+    COMMAND ${CMAKE_COMMAND} 
+        -DSOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.bin
+        -DVARIABLE_NAME=_acsavingmsgscreen
+        -DHEADER_FILE=${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.h
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/bin2h.cmake"
+    COMMAND ${CMAKE_COMMAND} -E echo "completed converting to header... savingmsgscreen.bin"
+    COMMENT "Generating source code from script..."
+    VERBATIM
+)
+
+add_custom_command(
     OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/waitforreset.h"
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/waitforreset.asm
     COMMAND ${CMAKE_COMMAND} -E echo "assembling... waitforreset.asm"
@@ -87,6 +106,8 @@ add_custom_command(
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/rom_pencil.h"
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../cvbasic/splash.bas
+    # Run after rom.h: both cvbasic runs write cvbasic_temporary.asm in the same folder
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rom.h"
     COMMAND ${CMAKE_COMMAND} -E echo "compiling... splash.bas for pencil"
     COMMAND cd ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic
     COMMAND ./cvbasic.exe --pencil ${CMAKE_CURRENT_SOURCE_DIR}/../cvbasic/splash.bas 
@@ -128,6 +149,7 @@ add_definitions(-DUSE_TINYUSB -DCFG_TUSB_RHPORT0_MODE)
 #pico_set_linker_script(PICOLECO_cart ${CMAKE_CURRENT_SOURCE_DIR}/memmap_custom.ld)
 
 target_sources(PICOLECO_cart PUBLIC 
+    ${CMAKE_CURRENT_LIST_DIR}/savingmsgscreen.h
     ${CMAKE_CURRENT_LIST_DIR}/rom.h
     ${CMAKE_CURRENT_LIST_DIR}/waitforreset.h
     ${CMAKE_CURRENT_LIST_DIR}/main.c 
@@ -142,6 +164,7 @@ target_sources(PICOLECO_cart PUBLIC
 )
 
 target_sources(PICOLECO_cart_Pencil PUBLIC 
+    ${CMAKE_CURRENT_LIST_DIR}/savingmsgscreen.h
     ${CMAKE_CURRENT_LIST_DIR}/rom_pencil.h
     ${CMAKE_CURRENT_LIST_DIR}/waitforreset_pencil.h
     ${CMAKE_CURRENT_LIST_DIR}/main.c

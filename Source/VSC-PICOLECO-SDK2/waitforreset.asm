@@ -1,16 +1,16 @@
 ; Different headers needed for Colecovision and Pencil
 
-org $8000
+org $6000
 ifndef pencil
 	db	$55, $aa
 	dw	$00
 	dw	$00
 	dw	$00
 	dw	$00
-	dw	start
+	dw	start + $2000
 else
     db	"COPYRIGHT SOUNDIC"     ; Required $8000-$8010 signature
-    jp	start                   ; $8011: Main Entry
+    jp	start + $2000           ; $8011: Main Entry
     jp	nmi_handler             ; $8014: NMI Handler
 
 nmi_handler:
@@ -23,10 +23,17 @@ endif
 start:
 ;	Disable Interrupts
 	di
+;	Move reset loop into 1k internal Coleco ram
+    ld	hl, $8000	; Load source address into HL
+    ld	de, $6000	; Load destination address into DE
+    ld	bc, 250		; Load number of bytes to copy into BC
+    ldir			; Copy block of memory
+	jp	RAM_START	; Execute reset loop
 
 ;	Not sure Pencil has peripherals at the SGM ports and
 ;	no SGM support in current Pencil carts, so we will not
 ;	do this just in case.
+RAM_START:
 ifndef pencil
 ;	Silence the SGM audio
 	ld b, 3			; Loop counter (3 channels: A, B, and C)
@@ -74,29 +81,46 @@ ResetVDP:
     out	($a1), a
 
     ; -------------------------------------------------------------------------
+    ; 3. Clear VDP Register 7 (Background color to transparent (black))
+    ;    Default: 0x00 
+    ; -------------------------------------------------------------------------
+    ld	a, 0x00              ; Value to write
+    out	($a1), a
+    ld	a, 0x87              ; Bit 7 + Register 7
+    out	($a1), a
+
+    ; -------------------------------------------------------------------------
     ; 3. Flush Internal 14-bit Address Latch & Status Flags
     ;    Reading the status port resets the internal multi-byte toggle phase
     ;    and clears the transient F, C, and 5S flags.
     ; -------------------------------------------------------------------------
     in	a, ($a1)
 	
-;	Move reset loop into 1k internal Coleco ram
-    ld	hl, loop	; Load source address into HL
-    ld	de, $6200	; Load destination address into DE
-    ld	bc, 100		; Load number of bytes to copy into BC
-    ldir			; Copy block of memory
-	jp	$6200		; Execute reset loop
-loop:
+floop:
+	ld	a,($8441)	; Is the cart finished loading?
+	ld	b, 2		; Loop counter 
+floop1:
+	nop
+	djnz floop1		; Decrement B and loop if B > 0
+	cp	$a5			; a5 = done
+	jr	nz, floop	; Try again (wait until loaded)
+
+sloop:
 	ld	a,($8442)	; Is the cart finished loading?
-	ld	b, 10		; Loop counter (3 channels: A, B, and C)
-loop1:
+	ld	b, 2		; Loop counter 
+sloop1:
 	nop
-	djnz loop1		; Decrement B and loop if B > 0
-	cp	-1			; -1 = not done
-	jr	z, loop		; Try again (wait until loaded)
-	ld	a,($8443)	; Let the PiColeco know you are reseting
-	ld	b, 100		; Loop counter
-loop2:
+	djnz sloop1		; Decrement B and loop if B > 0
+	cp	$5a			; 5a = done
+	jr	nz, floop	; Try again (wait until loaded)
+
+	ld	a,($8443)	; Let the PiColeco know you are resetting
+	ld	b, 200		; Loop counter
+tloop1:
 	nop
-	djnz loop2		; Decrement B and loop if B > 0
+	djnz tloop1		; Decrement B and loop if B > 0
+	im   0
+	ld   a, 0
+	ld   r, a
+	ld   i, a
 	jp	0			; Reset (Execute form location zero like power-up)

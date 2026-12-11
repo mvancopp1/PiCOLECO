@@ -17,7 +17,7 @@
   poke $f006,6 ' Skip Splash? 121=y  = yes!
   for i=0 to 3:wait:next i
   do
-    status = peek($8000+5999)
+    status = peek($A000)
   loop while status=0
 
   if (status <> 121) then
@@ -74,7 +74,7 @@ loop:
 
   startup_count = 0
 inizio:
-  while (peek($8000+5999)<>1) and (startup_count < 120)
+  while (peek($A000)<>1) and (startup_count < 120)
     poke ($f001),1 ' read dir
       for i=0 to 3:wait:next i
     startup_count = startup_count+1
@@ -92,7 +92,7 @@ inizio:
     VPOKE $1800+32*23+31,133
     print at (12 * 32) + 6, "Waiting for directory"
     print at (13 * 32) + 8, "list to load..."
-    while (peek($8000+5999)<>1)
+    while (peek($A000)<>1)
       poke ($f001),1 ' read dir
       for i=0 to 3:wait:next i
     wend
@@ -104,11 +104,11 @@ newdir:
   	FOR c = 3 TO 22
       for i = 1 to 30
 	  vpoke $1800+32*c,129
-		vpoke $1800+32*c+i, peek($8000+6002+((c-3)*32)+i-1)
+		vpoke $1800+32*c+i, peek($A003+((c-3)*32)+i-1)
 	  next i 
-	  if peek($8000+6002+(32*(c-3)))>0 then totfile=totfile+1
+	  if peek($A003+(32*(c-3)))>0 then totfile=totfile+1
 	  vpoke $1800+32*c+31,129
-	  if peek($8000+7000+(c-3))=1 then 
+	  if peek($A400+(c-3))=1 then 
 	  end if
 	  WAIT
 	NEXT c
@@ -169,11 +169,11 @@ newdir:
    goto get_input
     
 nextpage:
-   poke $8000+5999,0 ' wait for goto
+   poke $A000,0 ' wait for goto
    poke $f003,3 ' next page
    print at 32*23,"--> Next Page"
    for i=0 to 3:wait:next i
-   while peek($8000+5999)<>1:wend
+   while peek($A000)<>1:wend
  
    goto newdir
    
@@ -181,7 +181,7 @@ prevpage:
    poke $f004,4 ' prev page
    print at 32*23,"--> Prev Page"
    for i=0 to 3:wait:next i
-   while peek($8000+5999)<>1:wend
+   while peek($A000)<>1:wend
    
    goto newdir
   
@@ -189,24 +189,24 @@ updir:
    poke $f005,5 ' up Dir
    print at 32*23,"--> Up DIR"
    for i=0 to 3:wait:next i
-   while peek($8000+5999)<>1:wend
+   while peek($A000)<>1:wend
    goto newdir
 
 rungame:  
   CLS  
   poke $f100+numfile,numfile ' file to run
   poke $f002,2 ' run file
-  if peek($8000+7100+numfile-1)=1 then  ' is opendir
+  if peek($A400+numfile-1)=1 then  ' is opendir
   print at 32*23,"--> Open DIR"
   for i=0 to 3:wait:next i
-  while peek($8000+5999)<>1:wend
+  while peek($A000)<>1:wend
   goto newdir
   end IF
   ' else is run game
   
   print at 32*4,"Loading ROM:"
   for i=0 to 255
-	vpoke $1800+32*5+i, peek($8000+6002+i)
+	vpoke $1800+32*5+i, peek($A003+i)
   next i
   for i=1 to 32
   border i
@@ -261,10 +261,12 @@ settings_screen:
   poke $f007,7 
   for i=0 to 6:wait:next i
    do
-    status = peek($8000+5999)
+    status = peek($A000)
    loop while status=0
-   if ((status and $f0) > 01) then skipSplash = 255
-   if ((status and $0f) > 01) then restartCart = 255
+   if ((status and $80) = $80) then skipSplash = 255
+   if ((status and $40) = $40) then restartCart = 255
+   if ((status and $20) = $20) then skipSaveCartData = 255
+   if ((status and $01) = $01) then displaysave = 255
   
    VPOKE $1800,130
    FOR c= 1 TO 30
@@ -292,13 +294,17 @@ settings_screen:
    VPOKE $1800+32*23+31,133
    print at 34+6,"PiCOLECO Settings "
    print at 3*32+2+8,"#=Save, *=Exit"
-   print at 23*32+2+12,"v3.10M"
+   print at 23*32+2+12,"v3.20M"
    print at 7*32+2,"Press # to toggle:"
 redraw_settings:
    print at 8*32+2,"1 = Skip Splash Screen: "
     if (skipSplash=255) then print at 8*32+30,"Y" else print at 8*32+30,"N"
    print at 9*32+2,"2 = Restart with Last Cart: "
     if (restartCart=255) then print at 9*32+30,"Y" else print at 9*32+30,"N"
+   if (displaysave=255) then
+      print at 10*32+2,"3 = Skip Saving Cart Data: "
+      if (skipSaveCartData=255) then print at 10*32+30,"Y" else print at 10*32+30,"N"
+   end if
    for i=0 to 30:wait:next i
 settings_loop:
    do 
@@ -311,6 +317,7 @@ settings_loop:
 
   if (k=1) then gosub toggle_splash_setting : goto redraw_settings
    if (k=2) then gosub toggle_cart_setting : goto redraw_settings
+   if (k=3) then gosub toggle_savecartdata_setting : goto redraw_settings
    if (k=10) then goto newdir
    if (k=11) then gosub save_settings : goto redraw_settings
    goto settings_loop
@@ -328,20 +335,22 @@ toggle_cart_setting: PROCEDURE
    return
 END
 
+toggle_savecartdata_setting: PROCEDURE
+   if (skipSaveCartData=255) then skipSaveCartData=0 else skipSaveCartData=255
+   print at 32*22+2,"Not Saved!          "
+   return
+END
+
 save_settings: PROCEDURE
    value = 0
-   if (skipSplash=255) then value = value + 240
-   if (restartCart=255) then value = value + 15
+   if (skipSplash=255) then value = value OR $80
+   if (restartCart=255) then value = value OR $40
+   if (skipSaveCartData=255) then value = value OR $20
    poke $f100 + value, value
    poke $f008, 8 ' save settings
    print at 32*22+2,"Settings Saved!     "
    return
 END
-
-saved_string:
-	DATA BYTE "Test string",0
-
-    include "cv_logo.bas"
 
 char0:
 DATA BYTE $00,$00,$00,$00,$00,$00,$00,$00
@@ -428,3 +437,10 @@ DATA BYTE $a4,$a4,$a4,$a4,$a4,$a4,$a4,$a4
 DATA BYTE $a4,$a4,$a4,$a4,$a4,$a4,$a4,$a4
 DATA BYTE $a4,$a4,$a4,$a4,$a4,$a4,$a4,$a4
 DATA BYTE $a4,$a4,$a4,$a4,$a4,$a4,$a4,$a4
+
+
+saved_string:
+	DATA BYTE "Test string",0
+
+    include "cv_logo.bas"
+
