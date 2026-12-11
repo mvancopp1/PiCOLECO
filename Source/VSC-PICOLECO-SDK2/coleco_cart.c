@@ -246,6 +246,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_mega_cart()) {
 	uint32_t addr_offset = 0x00000000;
 	uint32_t pins;
 	uint32_t addr;
+	uint32_t hot_spot_addr = 0x7fc0; 
 
 	switch (bank_type) {
 		case (4):
@@ -265,11 +266,14 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_mega_cart()) {
 			break;
 		case (9):
 			rom_bank_mask = 127;
+			hot_spot_addr = 0x7f00;
 			break;
 		case (10):
 			rom_bank_mask = 255;
+			hot_spot_addr = 0x7f00;
 			break;
 	}
+	
 	rom_offset = (rom_bank_mask * 0x4000);
 	while (bank_type > 0) {
 		pins = gpio_get_all();
