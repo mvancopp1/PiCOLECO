@@ -9,7 +9,7 @@ PiCOLECO is a multicart DIY yourself based on cheap "purple" Raspberry Pi Pico c
 It should work for all known Colecovision ROM types:
   - Standard 32k
   - Activision 64k carts: Boxxle, Jewel Panic, The Black Onyx,
-  - MegaCart: 128k, 256k, 512k, and 1M are all supported (v3.10M and above).
+  - MegaCart: 128k, 256k, 512k, 1MB, 2MB, and 4MB are all supported (v3.22M and above).
 
 **WARNING!** "purple" Pico has not the same pinout of original Raspberry "green" ones, you MUST use the clone or you may damage your hardware. **You must use the 16MByte** version of the Purple Pico (the small 8 pin chip will be label "25Q128". The "25Q32" is a 4Mbyte version and will not work properly once you start adding files.
 
