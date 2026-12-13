@@ -294,7 +294,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_mega_cart()) {
 				}
 				SET_DATA_MODE_IN;
 			} else {
-				if (addr >= 0x7fc0) {
+				if (addr >= hot_spot_addr) {
 					bank = ((addr & rom_bank_mask));
 					addr_offset = (uint32_t)((uint32_t)(bank - 1) * (uint32_t)0x4000);
 				}

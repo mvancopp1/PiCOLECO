@@ -294,7 +294,7 @@ settings_screen:
    VPOKE $1800+32*23+31,133
    print at 34+6,"PiCOLECO Settings "
    print at 3*32+2+8,"#=Save, *=Exit"
-   print at 23*32+2+12,"v3.21M"
+   print at 23*32+2+12,"v3.22M"
    print at 7*32+2,"Press # to toggle:"
 redraw_settings:
    print at 8*32+2,"1 = Skip Splash Screen: "
