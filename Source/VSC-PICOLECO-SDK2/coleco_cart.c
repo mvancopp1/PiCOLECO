@@ -27,6 +27,7 @@
 #include "pico/divider.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
+#include "hardware/structs/timer.h"
 #include "coleco_cart.h"
 
 #include "tusb.h"
@@ -137,6 +138,15 @@ typedef struct {
 
 save_data_t __uninitialized_ram(save_data);
 
+/*
+RAM copies of the special carts served while a game loads (cart_type < 0).
+The originals are const arrays in flash. Core1 must never read flash while
+core0 erases or programs it (XIP is unavailable then), so core1 serves these
+copies instead. Filled in coleco_cart_main() before core1 is first started.
+*/
+static uint8_t waitforreset_ram[sizeof(_acwaitforreset)] __attribute__((aligned(4)));
+static uint8_t savingmsg_ram[sizeof(_acsavingmsgscreen)] __attribute__((aligned(4)));
+
 char rb_lo, rb_hi;
 // Pico -> menu mailbox. Offsets from $8000, placed at $A000+ so it can never
 // overwrite the 8K menu ROM. splash.bas must use the same addresses.
@@ -154,12 +164,14 @@ int page_first = 0, page_end = 0;
 volatile char cmd = 0;
 char error_buf[40];
 bool cmd_executing;
-int detected_bank_type = 0;
+int detected_cart_type = 0;
 int rom_size;
 int last_pos;
 volatile bool cart_loading = false;
-volatile int pending_bank_type = 0;
-volatile int bank_type = 0;
+volatile int pending_cart_type = 0;
+volatile int cart_type = 0;
+volatile bool cart_loop_started = false;
+volatile uint32_t core1_live_count = 0;
 BYTE file_header[200];
 char auto_save_header[] = "This cart needs a file save:::";
 uint32_t sector_map[((4 * (1024 * 1024)) / 512)] __attribute__((aligned(4)));
@@ -248,7 +260,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_mega_cart()) {
 	uint32_t addr;
 	uint32_t hot_spot_addr = 0x7fc0; 
 
-	switch (bank_type) {
+	switch (cart_type) {
 		case (4):
 			rom_bank_mask = 3;
 			break;
@@ -275,7 +287,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_mega_cart()) {
 	}
 	
 	rom_offset = (rom_bank_mask * 0x4000);
-	while (bank_type > 0) {
+	while (cart_type > 0) {
 		pins = gpio_get_all();
 		addr = (pins & BUS_PIN_MASK);
 		if ((pins & FLAG_MASK) != 0x0f000000) {
@@ -293,6 +305,10 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_mega_cart()) {
 				while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
 				}
 				SET_DATA_MODE_IN;
+				if (addr == 0x00) {
+					bank =1;
+					addr_offset = 0x00000000;
+				}
 			} else {
 				if (addr >= hot_spot_addr) {
 					bank = ((addr & rom_bank_mask));
@@ -326,7 +342,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_lord_of_Dungeons())
 	uint32_t addr;
 	uint32_t pins;
 
-	while (bank_type > 0) {
+	while (cart_type > 0) {
 		pins = gpio_get_all();
 		if ((pins & FLAG_MASK) != 0x0f000000) {
 			addr = (pins & BUS_PIN_MASK);
@@ -526,7 +542,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_activision()) {
 	ee_init(save_data.cart_size > (1 * 1024) ? EE_24C256 : EE_24C08, 0x50);
 	cart_scl = 1u;
 	cart_sda = 1u;
-	while (bank_type > 0) {
+	while (cart_type > 0) {
 		pins = gpio_get_all();
 		addr = (pins & BUS_PIN_MASK);
 		if ((pins & FLAG_MASK) != 0xf000000) {
@@ -607,7 +623,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_std_cart()) {
 	uint32_t addr;
 	uint32_t pins;
 
-	while (bank_type > 0) {
+	while (cart_type > 0) {
 		pins = gpio_get_all();
 		if ((pins & FLAG_MASK) != 0x0f000000) {
 			addr = (pins & BUS_PIN_MASK);
@@ -644,7 +660,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 	SET_DATA_MODE_IN;
 
 	while (1) {
-		while (bank_type == 0) {
+		while (cart_type == 0) {
 			pins = gpio_get_all();
 			uint8_t enable_bank = ((pins & FLAG_MASK) >> FCE0_PIN);
 			if (enable_bank != 0b1111) {
@@ -697,42 +713,50 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 				}
 			}
 		} // game choosen at this point!
-		if (bank_type == 1) {
+		if (cart_type == 1) {
 			run_std_cart();
 		}
-		if ((bank_type >= 4) && (bank_type <= 10)) { //MegaCarts
+		if ((cart_type >= 4) && (cart_type <= 10)) { //MegaCarts
 			run_mega_cart();
 		}
-		if (bank_type == 3) { //Lord of the Dungeons with save RAM support
+		if (cart_type == 3) { //Lord of the Dungeons with save RAM support
 			run_lord_of_Dungeons();
 		}
-		if (bank_type == 2) {
+		if (cart_type == 2) {
 			run_activision();
 		}
-		if (bank_type < 0) {
+		if (cart_type < 0) {
+//			core1_live_count = 0;
 			cart_loading = true;
-			int loop_bank_type = bank_type;
-			const BYTE *special_rom = _acwaitforreset;
-			if (bank_type == -3) {
-				special_rom = _acsavingmsgscreen;
+			/* RAM copies: this loop must not touch flash, so core0 can write flash meanwhile */
+			const BYTE *special_rom = waitforreset_ram;
+			if (cart_type == -3) {
+				special_rom = savingmsg_ram;
 			}
-			if ((bank_type == -1) || (bank_type == -3)) {
-				reset();
-			}
-			while (bank_type < 0) {
+			bool first_loop = true;
+			while (cart_type < 0) {
+				if (((cart_type == -1) || (cart_type == -3))
+					&& (first_loop)) {
+					first_loop = false;
+					reset();
+				}
 				pins = gpio_get_all();
 				if ((pins & FLAG_MASK) != 0x0f000000) {
 					addr = (pins & BUS_PIN_MASK);
 					SET_DATA_MODE_OUT;
 					switch (addr) {
 						case 0x441:
-							gpio_put_masked(DATA_PIN_MASK, cart_loading ? 0x00 : 0xa5a5ffff);
+							gpio_put_masked(DATA_PIN_MASK, cart_loading ? 0x00 : 0x00a50000);
+							cart_loop_started = true;
 							break;
 						case 0x442:
-							gpio_put_masked(DATA_PIN_MASK, cart_loading ? 0x00 : 0x5a5affff);
+							gpio_put_masked(DATA_PIN_MASK, cart_loading ? 0x00 : 0x005a0000);
+							cart_loop_started = true;
 							break;
 						case 0x443:
-							bank_type = pending_bank_type;
+							gpio_put_masked(DATA_PIN_MASK, 0x00);
+							cart_type = pending_cart_type;
+							cart_loop_started = true;
 							break;
 						default:
 							gpio_put_masked(DATA_PIN_MASK, (special_rom[addr]) << 16);
@@ -748,6 +772,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 					}
 					SET_DATA_MODE_IN;
 				}
+//				core1_live_count++;
 			}
 		}
 	}
@@ -758,20 +783,31 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 ////////////////////////////////////////////////////////////////////////////////////
 //                     MENU Reset
 ////////////////////////////////////////////////////////////////////////////////////
-void flexible_reset(uint loop_count) {
+/*
+reset() is called from core1's special-cart loop, which must not touch flash
+while core0 writes flash. So these run from RAM, and wait on the hardware
+timer directly instead of calling sleep_ms() (which lives in flash).
+*/
+static inline void __not_in_flash_func(ram_delay_us)(uint32_t us) {
+	uint32_t start = timer_hw->timerawl;
+	while ((uint32_t)(timer_hw->timerawl - start) < us) {
+	}
+}
+
+void __not_in_flash_func(flexible_reset)(uint loop_count) {
 
 	if (loop_count > 0) {
 		for (int i = 0; i < 6; i++) {
 			//while (((gpio_get_all() & FLAG_MASK)>>FCE0_PIN)!=0b1111);
 			SET_DATA_MODE_OUT;
 			gpio_put_masked(DATA_PIN_MASK, 0xc7 << 16);
-			sleep_ms(5);
+			ram_delay_us(5000);
 			SET_DATA_MODE_IN;
 		}
 	}
 }
 
-void reset() {
+void __not_in_flash_func(reset)() {
 	flexible_reset(3);
 }
 
@@ -996,21 +1032,21 @@ closefile:
 	f_close(&fil);
 cleanup:
 	f_mount(0, "", 0);
-	detected_bank_type = 1;
+	detected_cart_type = 1;
 	if (rom_size > (32 * 1024))
-		detected_bank_type = 4;
+		detected_cart_type = 4;
 	if (rom_size > 64 * 1024)
-		detected_bank_type = 5;
+		detected_cart_type = 5;
 	if (rom_size > 128 * 1024)
-		detected_bank_type = 6;
+		detected_cart_type = 6;
 	if (rom_size > 256 * 1024)
-		detected_bank_type = 7;
+		detected_cart_type = 7;
 	if (rom_size > 512 * 1024)
-		detected_bank_type = 8;
+		detected_cart_type = 8;
 	if (rom_size > 1024 * 1024)
-		detected_bank_type = 9;
+		detected_cart_type = 9;
 	if (rom_size > 2048 * 1024)
-		detected_bank_type = 10;
+		detected_cart_type = 10;
 
 	file_checksum = 0;
 	for (uint i = 0; i < sizeof(file_header); i++) {
@@ -1024,7 +1060,7 @@ cleanup:
 	if ((((file_header[0] == 0x55) && (file_header[1] == 0xAA)) ||
 	     (memcmp(file_header, "COPYRIGHT SOUNDIC", 17) == 0)) &&
 	    (rom_size <= 64 * 1024) && (rom_size > 32 * 1024)) {
-		detected_bank_type = 2;
+		detected_cart_type = 2;
 		save_data.cart_size = 1024u;
 		// Is this the Boxxle cart?
 		if (file_checksum == 22881)
@@ -1059,7 +1095,7 @@ cleanup:
 	*/
 	if ((((file_header[0] == 0x55) && (file_header[1] == 0xAA)) && (file_checksum == 0x232a)) &&
 	    (rom_size <= 32 * 1024)) {
-		detected_bank_type = 3;
+		detected_cart_type = 3;
 		memset(save_data.cart_info, 0, sizeof(save_data.cart_info));
 		strcpy(save_data.cart_info, auto_save_header);
 		strcat(save_data.cart_info, filename);
@@ -1281,25 +1317,25 @@ void load_game() {
 		for (int i = 0; i < 8; i++) {
 			rom_buffer[MB_NAMES + 32 + i] = str[i];
 		}
-		if (detected_bank_type == 2) {
+		if (detected_cart_type == 2) {
 			rom_buffer[MB_NAMES + 42] = 'B';
 			rom_buffer[MB_NAMES + 43] = 'S';
-		} else if (detected_bank_type == 3) {
+		} else if (detected_cart_type == 3) {
 			rom_buffer[MB_NAMES + 42] = 'B';
 			rom_buffer[MB_NAMES + 43] = '3';
-		} else if (detected_bank_type == 4) {
+		} else if (detected_cart_type == 4) {
 			rom_buffer[MB_NAMES + 42] = 'B';
 			rom_buffer[MB_NAMES + 43] = '4';
-		} else if (detected_bank_type == 5) {
+		} else if (detected_cart_type == 5) {
 			rom_buffer[MB_NAMES + 42] = 'B';
 			rom_buffer[MB_NAMES + 43] = '5';
-		} else if (detected_bank_type == 6) {
+		} else if (detected_cart_type == 6) {
 			rom_buffer[MB_NAMES + 42] = 'B';
 			rom_buffer[MB_NAMES + 43] = '6';
-		} else if (detected_bank_type == 7) {
+		} else if (detected_cart_type == 7) {
 			rom_buffer[MB_NAMES + 42] = 'B';
 			rom_buffer[MB_NAMES + 43] = '7';
-		} else if (detected_bank_type == 8) {
+		} else if (detected_cart_type == 8) {
 			rom_buffer[MB_NAMES + 42] = 'B';
 			rom_buffer[MB_NAMES + 43] = '8';
 		} else {
@@ -1321,25 +1357,33 @@ void load_game() {
 		Set to an invalid rom type so the _not_in_rom will not
 		process data requests while loading.
 		*/
-		pending_bank_type = detected_bank_type;
-		bank_type = -1;
+		pending_cart_type = detected_cart_type;
+		cart_loop_started = false;
+		cart_type = -1;
+		uint32_t watch_dog = 0;
+		while(!cart_loop_started) {
+			if (watch_dog > 500) {
+				watch_dog = 0;
+				reset();
+			}
+			watch_dog += 1;
+		}
 		// If RememberLastCart is off, we don't save it.
+		int br = load_file(path); // load rom in files[]
 		if (config.remember_last_cart) {
 			/*
-			We must stop core1 to write the file otherwise it crashes.
+			Core1 keeps serving the wait-for-reset cart while we write: its loop
+			and the cart image it serves are in RAM, so it never touches flash.
+			cart_loading is still true, so the Coleco will not switch to the game
+			(which is served from flash) until after this write has finished.
 			*/
-			sleep_ms(100);
-			multicore_reset_core1();
 			write_config_values("/picoleco.cfg");
-			bank_type = -2;
-			multicore_launch_core1(core1_main);
-			sleep_ms(75);
+			sleep_ms(10);
 		}
-		int br = load_file(path); // load rom in files[]
 		cart_loading = false;
-
 		while (1) {
-			sleep_ms(10000000);
+			sleep_ms(100);
+			cart_loading = false;
 		}
 	}
 }
@@ -1457,20 +1501,28 @@ FRESULT write_config_values(const char *filename) {
 
 void coleco_cart_main(uint32_t reset_reason) {
 
+	/*
+	Copy the special carts to RAM before core1 is started (see waitforreset_ram).
+	*/
+	memcpy(waitforreset_ram, _acwaitforreset, sizeof(waitforreset_ram));
+	memcpy(savingmsg_ram, _acsavingmsgscreen, sizeof(savingmsg_ram));
+
 	gpio_init_mask(ALL_GPIO_MASK);
 	/* 
 	Some of the Pico boards do not drive enough current when
 	a SGM TTL is in the Coleco. We need to change the default 4ma drive 
-	strength to 8ma for the data lines. This is done here.
+	strength to 12ma for the data lines. This is done here.
+	This was 8ma, but the Adam Expansion Module 3 + SGM + Colecovision cosole
+	didn't always work at 8ma.
 	*/
-	gpio_set_drive_strength(D0_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
-	gpio_set_drive_strength(D1_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
-	gpio_set_drive_strength(D2_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
-	gpio_set_drive_strength(D3_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
-	gpio_set_drive_strength(D4_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
-	gpio_set_drive_strength(D5_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
-	gpio_set_drive_strength(D6_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
-	gpio_set_drive_strength(D7_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
+	gpio_set_drive_strength(D0_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_set_drive_strength(D1_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_set_drive_strength(D2_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_set_drive_strength(D3_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_set_drive_strength(D4_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_set_drive_strength(D5_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_set_drive_strength(D6_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_set_drive_strength(D7_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
 
 	/*
 	Load the configurationData
@@ -1482,7 +1534,7 @@ void coleco_cart_main(uint32_t reset_reason) {
 	allows communications betwwen the menu cart and the Pico code (like fetching the
 	cart list).
 	*/
-	pending_bank_type = 0;
+	pending_cart_type = 0;
 
 #ifndef pencil
 	/*
@@ -1505,12 +1557,12 @@ void coleco_cart_main(uint32_t reset_reason) {
 		It will then wait for the final	cart selected to load and then reset the 
 		Colecovision so the final cart will be executed.
 		*/
-		bank_type = -3;
+		cart_type = -3;
 		/*
 		Start the second core so it can start serving the cart memory to the CV
 		*/
 		multicore_launch_core1(core1_main);
-		sleep_ms(200);
+		sleep_ms(10);
 		char *split = strstr(save_data.cart_info, split_pattern);
 		strcpy(filename, split + strlen(split_pattern));
 		memset(save_data.cart_info, 0, sizeof(save_data.cart_info));
@@ -1535,15 +1587,15 @@ void coleco_cart_main(uint32_t reset_reason) {
 			f_mount(&fs, "", 1);
 			error(2);
 		}
-		multicore_reset_core1();
-		sleep_ms(5);
+		/*
+		Core1 keeps serving the saving screen during the write: its loop and
+		the cart image are in RAM, so it never touches flash.
+		*/
 		f_write(&fil, save_data.ram, save_data.cart_size, NULL);
 		// 4. Close the file and unmount when done
 		f_close(&fil);
 		f_chmod(tmp_filename, AM_HID, AM_HID);
 		f_mount(&fs, "", 0);
-		bank_type = -1;
-		multicore_launch_core1(core1_main);
 	} else
 #endif
 	{
@@ -1553,7 +1605,7 @@ void coleco_cart_main(uint32_t reset_reason) {
 		It will then wait for the final	cart selected to load and then reset the 
 		Colecovision so the final cart will be executed.
 		*/
-		bank_type = -1;
+		cart_type = -1;
 		/*
 		Start the second core so it can start serving the cart memory to the CV
 		*/
@@ -1562,7 +1614,6 @@ void coleco_cart_main(uint32_t reset_reason) {
 	/*
 	Copy the Menu cart to ram (the special cart above is running while we load this cart).
 	*/
-	//memset(ROM,0,BINLENGTH);
 	memcpy(rom_buffer, _acsplash, _acsplash_size);
 	/*
 	See if we are to autostart the last cart that was loaded.
@@ -1578,8 +1629,8 @@ void coleco_cart_main(uint32_t reset_reason) {
 			Set to an invalid rom type so the _not_in_rom will not
 			process data requests while loading.
 			*/
-			pending_bank_type = detected_bank_type;
-			bank_type = -1;
+			pending_cart_type = detected_cart_type;
+			cart_type = -3;
 			int br = load_file(config.last_cart); // load rom in files[]
 			cart_loading = false;
 
@@ -1604,7 +1655,7 @@ void coleco_cart_main(uint32_t reset_reason) {
 		cmd_executing = false;
 		cmd = rom_buffer[0xf000];
 
-		if ((cmd > 0) && !(cmd_executing) && (bank_type == 0)) {
+		if ((cmd > 0) && !(cmd_executing) && (cart_type == 0)) {
 			switch (cmd) {
 				case 1: // read file list
 					cmd_executing = true;

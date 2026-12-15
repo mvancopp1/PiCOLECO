@@ -1,22 +1,24 @@
+org_addr: equ $6000
+org_offset: equ $8000 - org_addr
 ; Different headers needed for Colecovision and Pencil
 
-org $6000
+org org_addr
 ifndef pencil
 	db	$55, $aa
 	dw	$00
 	dw	$00
 	dw	$00
 	dw	$00
-	dw	start + $2000
+	dw	start + org_offset
 else
     db	"COPYRIGHT SOUNDIC"     ; Required $8000-$8010 signature
-    jp	start + $2000           ; $8011: Main Entry
+    jp	start + org_offset      ; $8011: Main Entry
     jp	nmi_handler             ; $8014: NMI Handler
 
 nmi_handler:
 	retn
     
-org $8034
+org org_addr+34
 	db	"2.02M!PICOLECO!2026"
 endif
 
@@ -25,7 +27,7 @@ start:
 	di
 ;	Move reset loop into 1k internal Coleco ram
     ld	hl, $8000	; Load source address into HL
-    ld	de, $6000	; Load destination address into DE
+    ld	de, org_addr	; Load destination address into DE
     ld	bc, 250		; Load number of bytes to copy into BC
     ldir			; Copy block of memory
 	jp	RAM_START	; Execute reset loop
@@ -115,10 +117,15 @@ sloop1:
 	jr	nz, floop	; Try again (wait until loaded)
 
 	ld	a,($8443)	; Let the PiColeco know you are resetting
-	ld	b, 200		; Loop counter
+	; Give time for PiColeco to enter new cart type loop
+	; and delay after reset on an adam.
+	ld	 bc, $ac1	; Loop counter $6b8f = 200ms
 tloop1:
-	nop
-	djnz tloop1		; Decrement B and loop if B > 0
+	dec  bc
+	ld   a,b
+	or   c
+	jr   nz,tloop1
+
 	im   0
 	ld   a, 0
 	ld   r, a
