@@ -30,8 +30,7 @@ add_custom_command(
     OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.h"
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.asm
     COMMAND ${CMAKE_COMMAND} -E echo "assembling... savingmsgscreen.asm"
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic/gasm80.exe
-        ${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.asm 
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic/gasm80.exe ${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.asm 
         -o ${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.bin 
     COMMAND ${CMAKE_COMMAND} -E echo "completed assembling... savingmsgscreen.asm"
     COMMAND ${CMAKE_COMMAND} -E echo "converting to header... savingmsgscreen.bin"
@@ -41,42 +40,24 @@ add_custom_command(
         -DHEADER_FILE=${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.h
         -P "${CMAKE_CURRENT_SOURCE_DIR}/bin2h.cmake"
     COMMAND ${CMAKE_COMMAND} -E echo "completed converting to header... savingmsgscreen.bin"
-    COMMENT "Generating source code from script..."
-    VERBATIM
-)
-
-add_custom_command(
-    OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/waitforreset.h"
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/waitforreset.asm
-    COMMAND ${CMAKE_COMMAND} -E echo "assembling... waitforreset.asm"
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic/gasm80.exe ${CMAKE_CURRENT_SOURCE_DIR}/waitforreset.asm 
-        -o ${CMAKE_CURRENT_SOURCE_DIR}/waitforreset.bin 
-    COMMAND ${CMAKE_COMMAND} -E echo "completed assembling... waitforreset.asm"
-    COMMAND ${CMAKE_COMMAND} -E echo "converting to header... waitforreset.bin"
-    COMMAND ${CMAKE_COMMAND} 
-        -DSOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/waitforreset.bin
-        -DVARIABLE_NAME=_acwaitforreset
-        -DHEADER_FILE=${CMAKE_CURRENT_SOURCE_DIR}/waitforreset.h
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/bin2h.cmake"
-    COMMAND ${CMAKE_COMMAND} -E echo "completed converting to header... waitforreset.bin"
    COMMENT "Generating source code from script..."
     VERBATIM
 )
 
 add_custom_command(
-    OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/waitforreset_pencil.h"
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/waitforreset.asm
-    COMMAND ${CMAKE_COMMAND} -E echo "assembling... waitforreset_pencil.asm"
-    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic/gasm80.exe -dpencil=1 ${CMAKE_CURRENT_SOURCE_DIR}/waitforreset.asm 
-        -o ${CMAKE_CURRENT_SOURCE_DIR}/waitforreset_pencil.bin 
-    COMMAND ${CMAKE_COMMAND} -E echo "completed assembling... waitforreset_pencil.asm"
-    COMMAND ${CMAKE_COMMAND} -E echo "converting to header... waitforreset_pencil.bin"
+    OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen_pencil.h"
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.asm
+    COMMAND ${CMAKE_COMMAND} -E echo "assembling... savingmsgscreen_pencil.asm"
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../../CvBasicCompiler/cvbasic/gasm80.exe -dpencil=1 ${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen.asm 
+        -o ${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen_pencil.bin 
+    COMMAND ${CMAKE_COMMAND} -E echo "completed assembling... savingmsgscreen_pencil.asm"
+    COMMAND ${CMAKE_COMMAND} -E echo "converting to header... savingmsgscreen_pencil.bin"
     COMMAND ${CMAKE_COMMAND} 
-        -DSOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/waitforreset_pencil.bin
-        -DVARIABLE_NAME=_acwaitforreset
-        -DHEADER_FILE=${CMAKE_CURRENT_SOURCE_DIR}/waitforreset_pencil.h
+        -DSOURCE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen_pencil.bin
+        -DVARIABLE_NAME=_acsavingmsgscreen
+        -DHEADER_FILE=${CMAKE_CURRENT_SOURCE_DIR}/savingmsgscreen_pencil.h
         -P "${CMAKE_CURRENT_SOURCE_DIR}/bin2h.cmake"
-    COMMAND ${CMAKE_COMMAND} -E echo "completed converting to header... waitforreset_pencil.bin"
+    COMMAND ${CMAKE_COMMAND} -E echo "completed converting to header... savingmsgscreen_pencil.bin"
     COMMENT "Generating source code from script..."
     VERBATIM
 )
@@ -134,10 +115,12 @@ add_executable(PICOLECO_cart_Pencil)
 target_compile_definitions(PICOLECO_cart PRIVATE
     PICO_FLASH_SIZE_BYTES=16777216
 #    PICO_FLASH_SIZE_BYTES=4194304
+    PICO_STACK_SIZE=0x1000    # core0 stack: all 4 KB of SCRATCH_Y (deepest path ~3.1 KB)
 )
 target_compile_definitions(PICOLECO_cart_Pencil PRIVATE
     PICO_FLASH_SIZE_BYTES=16777216
 #    PICO_FLASH_SIZE_BYTES=4194304
+    PICO_STACK_SIZE=0x1000    # core0 stack: all 4 KB of SCRATCH_Y (deepest path ~3.1 KB)
     pencil=1
 )
 #target_compile_options(PICOLECO_cart PRIVATE "-Os")
@@ -151,7 +134,6 @@ add_definitions(-DUSE_TINYUSB -DCFG_TUSB_RHPORT0_MODE)
 target_sources(PICOLECO_cart PUBLIC 
     ${CMAKE_CURRENT_LIST_DIR}/savingmsgscreen.h
     ${CMAKE_CURRENT_LIST_DIR}/rom.h
-    ${CMAKE_CURRENT_LIST_DIR}/waitforreset.h
     ${CMAKE_CURRENT_LIST_DIR}/main.c 
     ${CMAKE_CURRENT_LIST_DIR}/coleco_cart.c 
     ${CMAKE_CURRENT_LIST_DIR}/msc_disk.c 
@@ -164,9 +146,8 @@ target_sources(PICOLECO_cart PUBLIC
 )
 
 target_sources(PICOLECO_cart_Pencil PUBLIC 
-    ${CMAKE_CURRENT_LIST_DIR}/savingmsgscreen.h
+    ${CMAKE_CURRENT_LIST_DIR}/savingmsgscreen_pencil.h
     ${CMAKE_CURRENT_LIST_DIR}/rom_pencil.h
-    ${CMAKE_CURRENT_LIST_DIR}/waitforreset_pencil.h
     ${CMAKE_CURRENT_LIST_DIR}/main.c
     ${CMAKE_CURRENT_LIST_DIR}/coleco_cart.c
     ${CMAKE_CURRENT_LIST_DIR}/msc_disk.c

@@ -33,26 +33,28 @@ PSG:		equ $ff
 NAME_TABLE:	equ $1800	; VRAM layout (set by the register table below)
 COLOR_TABLE:	equ $2000
 SPRITE_ATTR:	equ $1b00
-RAM_TOP:	equ $6ffe	; 1 KB Coleco RAM ($6000-$7FFF mirrored)
+RAM_TOP:	equ $6400	; 1 KB Coleco RAM ($6000-$7FFF mirrored)
 
 	org org_addr
 
-	db $55,$aa		; cartridge header
-	dw 0
-	dw 0
-	dw 0
-	dw 0
-	dw START+org_offset		; start address
+ifndef pencil
+	db	$55, $aa
+	dw	$00
+	dw	$00
+	dw	$00
+	dw	$00
+	dw	start + org_offset
+else
+    db	"COPYRIGHT SOUNDIC"     ; Required $8000-$8010 signature
+    jp	start + org_offset      ; $8011: Main Entry
+    jp	nmi_handler             ; $8014: NMI Handler
 
-	jp 0	; rst $08
-	jp 0	; rst $10
-	jp 0	; rst $18
-	jp 0	; rst $20
-	jp 0	; rst $28
-	jp 0	; rst $30
-	jp 0	; rst $38
-	retn	; NMI handler
-	nop
+nmi_handler:
+	retn
+    
+org org_addr+34
+	db	"2.02M!PICOLECO!2026"
+endif
 
 START:
 	di
@@ -145,21 +147,36 @@ SgmLoop:
 	; Text.  VRAM address = NAME_TABLE + row*32 + (32 - length) / 2
 	ld hl,NAME_TABLE+9*32+(32-(LINE1_END-LINE1))/2
 	call vram_addr
+	ld a,($8440)	; Display Msgs?
+	ld hl,LINE_EMPTY 
+	cp  $a5			; Yes.
+	jr nz, l1_empty
 	ld hl,LINE1
+l1_empty:
 	ld b,LINE1_END-LINE1
 	ld c,VDP_DATA
 	otir
 
 	ld hl,NAME_TABLE+11*32+(32-(LINE2_END-LINE2))/2
 	call vram_addr
+	ld a,($8440)	; Display Msgs?
+	ld hl,LINE_EMPTY 
+	cp  $a5			; Yes.
+	jr nz, l2_empty
 	ld hl,LINE2
+l2_empty:
 	ld b,LINE2_END-LINE2
 	ld c,VDP_DATA
 	otir
 
 	ld hl,NAME_TABLE+12*32+(32-(LINE3_END-LINE3))/2
 	call vram_addr
+	ld a,($8440)	; Display Msgs?
+	ld hl,LINE_EMPTY 
+	cp  $a5			; Yes.
+	jr nz, l3_empty
 	ld hl,LINE3
+l3_empty:
 	ld b,LINE3_END-LINE3
 	ld c,VDP_DATA
 	otir
@@ -170,7 +187,6 @@ SgmLoop:
 	ld a,$81
 	out (VDP_CTRL),a
 
-	ld	a,($8440)	; Let the Pico know we are running.
 floop:
 	ld	a,($8441)	; Is the cart finished loading?
 	ld	b, 2		; Loop counter 
@@ -208,12 +224,8 @@ foloop1:
 	jr	nz, floop	; Try again (wait until loaded)
 
 	ld	a,($8443)	; Let the PiColeco know you are resetting
-	ld	b, 100		; Loop counter
-filoop:
-	nop
-	djnz filoop		; Decrement B and loop if B > 0
 
-	ld	 bc, $ac1	; Loop counter $6b8f = 200ms
+	ld	 bc, $50	; Loop counter $6b8f = 200ms
 siloop1:
 	dec  bc
 	ld   a,b
@@ -228,34 +240,34 @@ ResetVDP:
     ;    Default: 0x00 (Configures structural Graphics I Mode)
     ; -------------------------------------------------------------------------
     ld	a, 0x00              ; Value to write
-    out	($a1), a
+    out	(VDP_CTRL), a
     ld	a, 0x80              ; Bit 7 + Register 0
-    out	($a1), a
+    out	(VDP_CTRL), a
 
     ; -------------------------------------------------------------------------
     ; 2. Clear VDP Register 1 (Blank Screen, Disable Interrupts, 8x8 Sprites)
     ;    Default: 0x00 
     ; -------------------------------------------------------------------------
     ld	a, 0x00              ; Value to write
-    out	($a1), a
+    out	(VDP_CTRL), a
     ld	a, 0x81              ; Bit 7 + Register 1
-    out	($a1), a
+    out	(VDP_CTRL), a
 
     ; -------------------------------------------------------------------------
     ; 3. Clear VDP Register 7 (Background color to transparent (black))
     ;    Default: 0x00 
     ; -------------------------------------------------------------------------
     ld	a, 0x00              ; Value to write
-    out	($a1), a
+    out	(VDP_CTRL), a
     ld	a, 0x87              ; Bit 7 + Register 7
-    out	($a1), a
+    out	(VDP_CTRL), a
 
     ; -------------------------------------------------------------------------
     ; 3. Flush Internal 14-bit Address Latch & Status Flags
     ;    Reading the status port resets the internal multi-byte toggle phase
     ;    and clears the transient F, C, and 5S flags.
     ; -------------------------------------------------------------------------
-    in	a, ($a1)
+    in	a, (VDP_CTRL)
 
 	ld   a, 0
 	ld   r, a
@@ -305,6 +317,9 @@ LINE2_END:
 LINE3:
 	db "!! or Reset the Colecovision !!"
 LINE3_END:
+LINE_EMPTY:
+	db "                               "
+LINE_EMPTY_END:
 
 ; ---------------------------------------------------------------------------
 ; Font: char code, then 8 rows of pixels (bits 6..2 = the 5 columns).

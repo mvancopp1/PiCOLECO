@@ -265,7 +265,9 @@ void flash_write_sector(uint16_t sector, uint8_t offset, const void *buffer, uin
 void flash_erase_with_copy_sector(uint16_t sector, uint8_t preserve_bitmap)
 {
 //  printf("[FS] ERASE with COPY: %d\n", sector);
-    uint8_t buf[FLASH_SECTOR_SIZE];
+    /* static, not on the stack: 4 KB here ran core0's 2 KB stack down through
+       core1's stack (just below it) and crashed core1 during config writes */
+    static uint8_t buf[FLASH_SECTOR_SIZE];
     flash_read_sector(sector, 0, buf, FLASH_SECTOR_SIZE);
     flash_erase_sector(sector);
     for (int i=0; i<8; i++) {

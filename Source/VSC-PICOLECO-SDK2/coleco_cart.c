@@ -146,6 +146,13 @@ copies instead. Filled in coleco_cart_main() before core1 is first started.
 */
 static uint8_t waitforreset_ram[sizeof(_acwaitforreset)] __attribute__((aligned(4)));
 static uint8_t savingmsg_ram[sizeof(_acsavingmsgscreen)] __attribute__((aligned(4)));
+/*
+core1 gets its own stack in main RAM. Its default stack (SCRATCH_X, 0x20040800-0x20041000)
+sits directly below core0's stack, so a deep core0 call (FatFs + flash writes) overwrote
+core1's saved pointers and core1 then served garbage ("insert cartridge") or hung.
+With core1 moved here, core0 can use all of SCRATCH_X and SCRATCH_Y (8 KB) safely.
+*/
+static uint32_t core1_stack[512] __attribute__((aligned(8))); // 2 KB
 
 char rb_lo, rb_hi;
 // Pico -> menu mailbox. Offsets from $8000, placed at $A000+ so it can never
@@ -247,6 +254,141 @@ void error(int blink_count) {
 
 #pragma GCC push_options
 
+/*
+////////////////////////////////////////////////////////////////////////////////////
+//                     Start-up delay stub (Adam CV reset fix)
+////////////////////////////////////////////////////////////////////////////////////
+Some SGM games (Ghost, Children of the Night) black-screen on the Adam when they
+start right after a CV reset: the hardware is not ready for their first SGM RAM
+and AY checks. A real cartridge fails the same way. A 20 ms delay before the game
+starts fixes it on the Adam. (40 ms was also tried for Ghost on a ColecoVision.)
+
+The BIOS quick start ($55AA header) reads exactly $8000, $8001, $800A, $800B from
+the cart and then jumps to the start address it read from $800A. Its own code is
+in the console ROM, so no other cart reads happen in between; a running game cannot
+make this sequence because its own opcode fetches come from the cart.
+
+When core1 sees the sequence, the BIOS still gets the real start address. Core1
+then serves this stub over the game's first 22 bytes, at the start address itself:
+
+	start+0   di
+	start+1   in   a,($BF)        ; clear a pending VDP interrupt
+	start+3   ld   a,$82
+	start+5   out  ($BF),a
+	start+7   ld   a,$81
+	start+9   out  ($BF),a        ; VDP reg 1 = $82: display off, NMI off
+	start+11  ld   bc,$0AC1       ; 2753 x 26 T = about 20 ms
+	start+14  dec  bc
+	start+15  ld   a,b
+	start+16  or   c
+	start+17  jr   nz,start+14
+	start+19  jp   start
+
+Once the last byte of that jp has been served, the stub is switched off, so the
+jump lands on the game's real code. While the stub runs, $8021/$8022 (the BIOS NMI
+jumps there) read as RETN, in case an NMI arrives before the stub turns NMIs off.
+The stub is only used when the start address is in $8024-$BFEA (after the header,
+and the whole stub inside the fixed $8000-$BFFF area).
+
+Timing: the serving loops put the ROM byte on the bus exactly as before, and only
+then run the boot check, while they wait for the read cycle to end. Normal reads
+are not slowed down. Only instruction fetches are ever replaced (the stub bytes and
+the RETN), never data reads: the replacement is written over the data pins after
+the ROM byte, well ahead of the Z80 latching an instruction fetch (about 700 ns
+with the ColecoVision wait state).
+*/
+#define ROM_BYTE(a) (*((BYTE *)(sector_map[((a) >> 9)] + ((a) & 0x1ff))))
+#define BOOT_STUB_LEN 22
+
+static uint8_t boot_stub[BOOT_STUB_LEN] = {
+	0xF3,             /* di */
+	0xDB, 0xBF,       /* in a,($BF) */
+	0x3E, 0x82,       /* ld a,$82 */
+	0xD3, 0xBF,       /* out ($BF),a */
+	0x3E, 0x81,       /* ld a,$81 */
+	0xD3, 0xBF,       /* out ($BF),a */
+	0x01, 0xC1, 0x0A, /* ld bc,$0AC1 (about 20 ms) */
+	0x0B,             /* dec bc */
+	0x78,             /* ld a,b */
+	0xB1,             /* or c */
+	0x20, 0xFB,       /* jr nz,dec bc */
+	0xC3, 0x00, 0x00  /* jp start, patched in boot_hook_init() */
+};
+
+static volatile uint32_t boot_cache_sink; /* see boot_hook_init() */
+
+typedef struct {
+	uint32_t hs;      /* 0 idle, 1 saw $8000, 2 saw $8001, 3 saw $800A, 4 stub running */
+	uint32_t start15; /* start address as a 15-bit cart address */
+	bool enabled;
+} boot_hook_t;
+
+/*
+fixed_offset: where the ROM's $8000 bank lives in the file (megacarts: last bank).
+*/
+static void __no_inline_not_in_flash_func(boot_hook_init)(boot_hook_t *h, uint32_t fixed_offset) {
+	uint32_t start = ROM_BYTE(fixed_offset + 0x0A) | (ROM_BYTE(fixed_offset + 0x0B) << 8);
+	h->hs = 0;
+	h->start15 = start & 0x7FFF;
+	h->enabled = (start >= 0x8024) && (start <= (0xC000 - BOOT_STUB_LEN));
+	boot_stub[BOOT_STUB_LEN - 2] = start & 0xFF;
+	boot_stub[BOOT_STUB_LEN - 1] = start >> 8;
+	/*
+	Warm the XIP flash cache with every ROM byte the boot path uses: the header and
+	start address ($8000-$800B), the NMI vector ($8021-$8022) and the bytes at the
+	start address that the stub is served over. After a menu load or autostart the
+	cache holds FatFs data (a flash write empties it completely), so these reads
+	would miss; a miss plus the boot check can then put a stub byte on the bus too
+	late. A CV reset during a running game always worked because they were cached.
+	This runs as core1 switches to the game, about 1 ms before the BIOS reads $8000.
+	*/
+	uint32_t sum = 0;
+	for (uint32_t i = 0; i < 0x0C; i++)
+		sum += ROM_BYTE(fixed_offset + i);
+	sum += ROM_BYTE(fixed_offset + 0x21) + ROM_BYTE(fixed_offset + 0x22);
+	if (h->enabled) {
+		for (uint32_t i = 0; i < BOOT_STUB_LEN; i++)
+			sum += ROM_BYTE(fixed_offset + h->start15 + i);
+	}
+	boot_cache_sink = sum; /* volatile store: keeps the compiler from dropping the reads */
+}
+
+/*
+Called after the ROM byte is on the bus, for cart reads in the $8000-$BFFF area
+when h->hs != 0 or a < 0x0C. a is the 15-bit cart address before any bank offset.
+Returns the byte to put on the bus instead, or -1 to leave the ROM byte.
+*/
+static __force_inline int boot_hook(uint32_t a, boot_hook_t *h) {
+	uint32_t hs = h->hs;
+	if (hs == 4) {
+		uint32_t i = a - h->start15;
+		if (i < BOOT_STUB_LEN) {
+			if (i == (BOOT_STUB_LEN - 1))
+				h->hs = 0; /* last byte of "jp start": the game takes over */
+			return boot_stub[i];
+		}
+		if (a == 0x0021)
+			return 0xED; /* RETN, for an NMI before the stub turns NMIs off */
+		if (a == 0x0022)
+			return 0x45;
+		if (a == 0x0000)
+			h->hs = 1; /* the BIOS is starting again */
+		return -1;
+	}
+	if (a == 0x0000)
+		hs = 1; /* header read: maybe the BIOS starting the cart */
+	else if ((hs == 1) && (a == 0x0001))
+		hs = 2;
+	else if ((hs == 2) && (a == 0x000A))
+		hs = 3;
+	else if ((hs == 3) && (a == 0x000B))
+		hs = h->enabled ? 4 : 0; /* the BIOS now jumps to start: serve the stub there */
+	else
+		hs = 0;
+	h->hs = hs;
+	return -1;
+}
+
 __attribute__((optimize("O3"))) void __not_in_flash_func(run_mega_cart()) {
 	/*
 	The upper, switchable bank, must default to 1 for Donkey Kong 3 to work.
@@ -287,6 +429,8 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_mega_cart()) {
 	}
 	
 	rom_offset = (rom_bank_mask * 0x4000);
+	boot_hook_t bh;
+	boot_hook_init(&bh, rom_offset);
 	while (cart_type > 0) {
 		pins = gpio_get_all();
 		addr = (pins & BUS_PIN_MASK);
@@ -296,6 +440,12 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_mega_cart()) {
 				SET_DATA_MODE_OUT;
 				gpio_put_masked(DATA_PIN_MASK, *((BYTE *)(sector_map[(addr >> 9)] + (addr & 0x1ff)))
 				                                   << 16);
+				/* boot check after the byte is out, so normal reads are not delayed */
+				if ((bh.hs != 0) || ((pins & BUS_PIN_MASK) < 0x0C)) {
+					int r = boot_hook(pins & BUS_PIN_MASK, &bh);
+					if (r >= 0)
+						gpio_put_masked(DATA_PIN_MASK, (uint32_t)r << 16);
+				}
 				/*
 				Wait for the cycle to complete before relasing the data. If we
 				release it to soon the data is intermittantly missed. This caused 
@@ -305,35 +455,30 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_mega_cart()) {
 				while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
 				}
 				SET_DATA_MODE_IN;
-				if (addr == 0x00) {
-					bank =1;
-					addr_offset = 0x00000000;
-				}
 			} else {
 				if (addr >= hot_spot_addr) {
 					bank = ((addr & rom_bank_mask));
 					addr_offset = (uint32_t)((uint32_t)(bank - 1) * (uint32_t)0x4000);
+				} else {
+					addr += addr_offset;
+					SET_DATA_MODE_OUT;
+					gpio_put_masked(DATA_PIN_MASK, *((BYTE *)(sector_map[(addr >> 9)] + (addr & 0x1ff)))
+													<< 16);
+					/*
+					Wait for the cycle to complete before relasing the data. If we
+					release it to soon the data is intermittantly missed. This caused 
+					many cartridges to be flaky. We don't need more CPU sppeed, just 
+					the waiting works fine.
+					*/
+					while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
+						// wait for the bus to be released
+					}
+					// release the data bus only after the read cycle has ended
+					SET_DATA_MODE_IN;
 				}
-				addr += addr_offset;
-				SET_DATA_MODE_OUT;
-				gpio_put_masked(DATA_PIN_MASK, *((BYTE *)(sector_map[(addr >> 9)] + (addr & 0x1ff)))
-				                                   << 16);
-				/*
-				Wait for the cycle to complete before relasing the data. If we
-				release it to soon the data is intermittantly missed. This caused 
-				many cartridges to be flaky. We don't need more CPU sppeed, just 
-				the waiting works fine.
-				*/
-				while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
-				}
-				// wait for the bus to be released
-				SET_DATA_MODE_IN;
+				if ((bh.hs != 0) && (bh.hs < 4))
+					bh.hs = 0; /* a read above $C000: not the BIOS start sequence */
 			}
-		} else {
-			// This code doesn't do anything but without it the loop fails
-			// and the cart doesn't work. It must be an optimizer issue or
-			// loop speed issue.
-			uint32_t bank_addr = (pins & 0x00007f00);
 		}
 	}
 }
@@ -542,6 +687,8 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_activision()) {
 	ee_init(save_data.cart_size > (1 * 1024) ? EE_24C256 : EE_24C08, 0x50);
 	cart_scl = 1u;
 	cart_sda = 1u;
+	boot_hook_t bh;
+	boot_hook_init(&bh, 0);
 	while (cart_type > 0) {
 		pins = gpio_get_all();
 		addr = (pins & BUS_PIN_MASK);
@@ -550,9 +697,22 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_activision()) {
 				SET_DATA_MODE_OUT;
 				gpio_put_masked(DATA_PIN_MASK, *((BYTE *)(sector_map[(addr >> 9)] + (addr & 0x1ff)))
 				                                   << 16);
+				/* boot check after the byte is out, so normal reads are not delayed */
+				if ((bh.hs != 0) || (addr < 0x0C)) {
+					int r = boot_hook(addr, &bh);
+					if (r >= 0)
+						gpio_put_masked(DATA_PIN_MASK, (uint32_t)r << 16);
+				}
 				if (addr == 0x0000) {
 					cart_scl = 1u;
 					cart_sda = 1u;
+				}
+				/*
+				Wait for the cycle to complete before releasing the data, as the
+				other loops do. This wait was missing here, so the bus was released
+				as soon as the byte was put out.
+				*/
+				while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
 				}
 				SET_DATA_MODE_IN;
 			} else {
@@ -614,6 +774,8 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_activision()) {
 					while ((gpio_get_all() & FLAG_MASK) != 0x0f000000) {
 					}
 				}
+				if ((bh.hs != 0) && (bh.hs < 4))
+					bh.hs = 0; /* a read above $C000: not the BIOS start sequence */
 			}
 		}
 	}
@@ -622,6 +784,8 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_activision()) {
 __attribute__((optimize("O3"))) void __not_in_flash_func(run_std_cart()) {
 	uint32_t addr;
 	uint32_t pins;
+	boot_hook_t bh;
+	boot_hook_init(&bh, 0);
 
 	while (cart_type > 0) {
 		pins = gpio_get_all();
@@ -629,6 +793,12 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(run_std_cart()) {
 			addr = (pins & BUS_PIN_MASK);
 			SET_DATA_MODE_OUT;
 			gpio_put_masked(DATA_PIN_MASK, *((BYTE *)(sector_map[(addr >> 9)] + (addr & 0x1ff))) << 16);
+			/* boot check after the byte is out, so normal reads are not delayed */
+			if ((bh.hs != 0) || (addr < 0x0C)) {
+				int r = boot_hook(addr, &bh);
+				if (r >= 0)
+					gpio_put_masked(DATA_PIN_MASK, (uint32_t)r << 16);
+			}
 			/*
 			Wait for the cycle to complete before relasing the data. If we
 			release it to soon the data is intermittantly missed. This caused 
@@ -726,17 +896,16 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 			run_activision();
 		}
 		if (cart_type < 0) {
-//			core1_live_count = 0;
+			bool display_saving_msg = false;
+			bool first_loop = true;
 			cart_loading = true;
 			/* RAM copies: this loop must not touch flash, so core0 can write flash meanwhile */
-			const BYTE *special_rom = waitforreset_ram;
-			if (cart_type == -3) {
-				special_rom = savingmsg_ram;
+			const BYTE *special_rom = savingmsg_ram;
+			if (cart_type == -2) {
+				display_saving_msg = true;				
 			}
-			bool first_loop = true;
 			while (cart_type < 0) {
-				if (((cart_type == -1) || (cart_type == -3))
-					&& (first_loop)) {
+				if (first_loop) {
 					first_loop = false;
 					reset();
 				}
@@ -745,6 +914,11 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 					addr = (pins & BUS_PIN_MASK);
 					SET_DATA_MODE_OUT;
 					switch (addr) {
+						case 0x440:
+							/* savingmsgscreen: $A5 = blank the lines, anything else = show the message */
+							gpio_put_masked(DATA_PIN_MASK, display_saving_msg ? 0x00a50000 : 0x00);
+							cart_loop_started = true;
+							break;
 						case 0x441:
 							gpio_put_masked(DATA_PIN_MASK, cart_loading ? 0x00 : 0x00a50000);
 							cart_loop_started = true;
@@ -759,7 +933,7 @@ __attribute__((optimize("O3"))) void __not_in_flash_func(core1_main()) {
 							cart_loop_started = true;
 							break;
 						default:
-							gpio_put_masked(DATA_PIN_MASK, (special_rom[addr]) << 16);
+							gpio_put_masked(DATA_PIN_MASK, (savingmsg_ram[addr]) << 16);
 							break;
 					}
 					/*
@@ -809,6 +983,26 @@ void __not_in_flash_func(flexible_reset)(uint loop_count) {
 
 void __not_in_flash_func(reset)() {
 	flexible_reset(3);
+}
+
+/*
+Park core0 for good once a game has been handed to core1. Runs from RAM with
+interrupts disabled, so core0 never fetches code from flash again (no timer,
+USB or sleep code). Any flash access by core0 competes with core1 for the XIP
+cache/QSPI bus and can make core1 serve a byte too late (e.g. the Ghosts'n
+Goblins ROM checksum failed when core0 woke every 100 ms). Never returns.
+*/
+static void __no_inline_not_in_flash_func(park_core0)(void) {
+	/*
+	Interrupts must be off: the USB stdio and timer interrupt handlers run from
+	flash and would keep competing with core1 for the XIP cache while it serves
+	the game (late bytes, e.g. a bad header -> "please insert cartridge").
+	ram_delay_us() polls the timer register, so it works with interrupts off.
+	*/
+	(void)save_and_disable_interrupts();
+	while (1) {
+		__wfi();
+	}
 }
 
 ////////////////////////////////////////////////////////////////////////////////////
@@ -1032,6 +1226,7 @@ closefile:
 	f_close(&fil);
 cleanup:
 	f_mount(0, "", 0);
+	memset(save_data.cart_info, 0, sizeof(save_data.cart_info));
 	detected_cart_type = 1;
 	if (rom_size > (32 * 1024))
 		detected_cart_type = 4;
@@ -1065,7 +1260,6 @@ cleanup:
 		// Is this the Boxxle cart?
 		if (file_checksum == 22881)
 			save_data.cart_size = (32U * 1024U);
-		memset(save_data.cart_info, 0, sizeof(save_data.cart_info));
 		strcpy(save_data.cart_info, auto_save_header);
 		strcat(save_data.cart_info, filename);
 		// Initialize the eeprom in case we don't hasve a file to load.
@@ -1096,7 +1290,6 @@ cleanup:
 	if ((((file_header[0] == 0x55) && (file_header[1] == 0xAA)) && (file_checksum == 0x232a)) &&
 	    (rom_size <= 32 * 1024)) {
 		detected_cart_type = 3;
-		memset(save_data.cart_info, 0, sizeof(save_data.cart_info));
 		strcpy(save_data.cart_info, auto_save_header);
 		strcat(save_data.cart_info, filename);
 		save_data.cart_size = (2 * 1024);
@@ -1360,16 +1553,22 @@ void load_game() {
 		pending_cart_type = detected_cart_type;
 		cart_loop_started = false;
 		cart_type = -1;
-		uint32_t watch_dog = 0;
-		while(!cart_loop_started) {
-			if (watch_dog > 500) {
-				watch_dog = 0;
+		/*
+		Give the Coleco 250 ms to reach the handshake reads before resetting it
+		again. The saving screen needs ~40 ms after a reset to get there; the old
+		loop-count watchdog reset it every ~30 ms, so it never got there.
+		*/
+		absolute_time_t next_reset = make_timeout_time_ms(250);
+		while (!cart_loop_started) {
+#ifndef pencil
+			if (time_reached(next_reset)) {
 				reset();
+				next_reset = make_timeout_time_ms(250);
 			}
-			watch_dog += 1;
+#endif
 		}
-		// If RememberLastCart is off, we don't save it.
 		int br = load_file(path); // load rom in files[]
+		// If RememberLastCart is off, we don't save it.
 		if (config.remember_last_cart) {
 			/*
 			Core1 keeps serving the wait-for-reset cart while we write: its loop
@@ -1378,13 +1577,14 @@ void load_game() {
 			(which is served from flash) until after this write has finished.
 			*/
 			write_config_values("/picoleco.cfg");
-			sleep_ms(10);
 		}
+		/* DIAGNOSTIC: hold the black wait screen for 3 s so it can be seen. Remove when done. */
+		//sleep_ms(3000);
 		cart_loading = false;
-		while (1) {
-			sleep_ms(100);
-			cart_loading = false;
-		}
+		/*
+		The game is now served by core1: park core0 in RAM so it never touches flash.
+		*/
+		park_core0();
 	}
 }
 
@@ -1515,14 +1715,14 @@ void coleco_cart_main(uint32_t reset_reason) {
 	This was 8ma, but the Adam Expansion Module 3 + SGM + Colecovision cosole
 	didn't always work at 8ma.
 	*/
-	gpio_set_drive_strength(D0_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
-	gpio_set_drive_strength(D1_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
-	gpio_set_drive_strength(D2_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
-	gpio_set_drive_strength(D3_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
-	gpio_set_drive_strength(D4_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
-	gpio_set_drive_strength(D5_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
-	gpio_set_drive_strength(D6_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
-	gpio_set_drive_strength(D7_PIN_NUMBER, GPIO_DRIVE_STRENGTH_12MA);
+	gpio_set_drive_strength(D0_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
+	gpio_set_drive_strength(D1_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
+	gpio_set_drive_strength(D2_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
+	gpio_set_drive_strength(D3_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
+	gpio_set_drive_strength(D4_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
+	gpio_set_drive_strength(D5_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
+	gpio_set_drive_strength(D6_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
+	gpio_set_drive_strength(D7_PIN_NUMBER, GPIO_DRIVE_STRENGTH_8MA);
 
 	/*
 	Load the configurationData
@@ -1557,11 +1757,11 @@ void coleco_cart_main(uint32_t reset_reason) {
 		It will then wait for the final	cart selected to load and then reset the 
 		Colecovision so the final cart will be executed.
 		*/
-		cart_type = -3;
+		cart_type = -2;
 		/*
 		Start the second core so it can start serving the cart memory to the CV
 		*/
-		multicore_launch_core1(core1_main);
+		multicore_launch_core1_with_stack(core1_main, core1_stack, sizeof(core1_stack));
 		sleep_ms(10);
 		char *split = strstr(save_data.cart_info, split_pattern);
 		strcpy(filename, split + strlen(split_pattern));
@@ -1609,7 +1809,7 @@ void coleco_cart_main(uint32_t reset_reason) {
 		/*
 		Start the second core so it can start serving the cart memory to the CV
 		*/
-		multicore_launch_core1(core1_main);
+		multicore_launch_core1_with_stack(core1_main, core1_stack, sizeof(core1_stack));
 	}
 	/*
 	Copy the Menu cart to ram (the special cart above is running while we load this cart).
@@ -1630,13 +1830,13 @@ void coleco_cart_main(uint32_t reset_reason) {
 			process data requests while loading.
 			*/
 			pending_cart_type = detected_cart_type;
-			cart_type = -3;
+			cart_type = -1;
 			int br = load_file(config.last_cart); // load rom in files[]
 			cart_loading = false;
-
-			while (1) {
-				sleep_ms(100000);
-			}
+			/*
+			The game is now served by core1: park core0 in RAM so it never touches flash.
+			*/
+			park_core0();
 		}
 	}
 	cart_loading = false;
