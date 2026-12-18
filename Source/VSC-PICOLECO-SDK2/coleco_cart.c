@@ -1824,7 +1824,7 @@ void coleco_cart_main(uint32_t reset_reason) {
 		/*
 		Check if the last cart file exists and has content.
 		*/
-		if (filesize_ext(config.last_cart, false) > 0) {
+		if (filesize_ext(config.last_cart, true) > 0) {
 			/*
 			Set to an invalid rom type so the _not_in_rom will not
 			process data requests while loading.
